@@ -166,7 +166,6 @@ fun RouterWebViewDialog(
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.setGeolocationEnabled(false)
-                            settings.databaseEnabled = false
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.loadsImagesAutomatically = true
