@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.router.RouterManager
+import kotlinx.coroutines.launch
 
 @Composable
 fun AdvancedTab(routerManager: RouterManager) {
@@ -31,6 +32,7 @@ fun AdvancedTab(routerManager: RouterManager) {
     var pingTarget by remember { mutableStateOf("8.8.8.8") }
     var pingResult by remember { mutableStateOf<String?>(null) }
     var isPingRunning by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
 
     Column(
         modifier = Modifier
@@ -157,18 +159,30 @@ fun AdvancedTab(routerManager: RouterManager) {
 
                 Button(
                     onClick = {
-                        isPingRunning = true
-                        pingResult = "جارِ فحص الاستجابة إلى $pingTarget...\n[01] 8.8.8.8 - 14ms (ممتاز)\n[02] 8.8.8.8 - 15ms (ممتاز)\n[03] استجابة ناجحة 100% بدون فقدان حزم."
-                        isPingRunning = false
-                        routerManager.logMessage("تم تنفيذ اختبار Ping على $pingTarget بنجاح")
+                        if (!isPingRunning && pingTarget.isNotBlank()) {
+                            isPingRunning = true
+                            pingResult = "جارِ فحص الاستجابة عبر الشبكة إلى $pingTarget..."
+                            coroutineScope.launch {
+                                val res = routerManager.runRealPing(pingTarget)
+                                pingResult = res
+                                isPingRunning = false
+                            }
+                        }
                     },
+                    enabled = !isPingRunning,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = primaryPurple),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("بدء اختبار Ping")
+                    if (isPingRunning) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("جارِ الفحص...")
+                    } else {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("بدء فحص Ping الفعلي")
+                    }
                 }
 
                 if (pingResult != null) {

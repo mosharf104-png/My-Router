@@ -6,6 +6,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -187,7 +188,7 @@ fun DashboardTab(
                     SpeedMetricBox(title = "سرعة الرفع (Up)", value = status.upstreamRate, color = Color(0xFF00897B))
                 }
 
-                InfoRow(label = "السرعة القصوى المحتملة", value = status.maxAttainableRate, icon = Icons.Default.TrendingUp)
+                InfoRow(label = "السرعة القصوى المحتملة", value = status.maxAttainableRate, icon = Icons.AutoMirrored.Filled.TrendingUp)
                 InfoRow(label = "هامش التشويش (SNR Margin)", value = status.snrMargin, icon = Icons.Default.SignalCellularAlt)
                 InfoRow(label = "انخفاض الخط (Attenuation)", value = status.lineAttenuation, icon = Icons.Default.Timeline)
             }
