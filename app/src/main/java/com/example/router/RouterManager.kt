@@ -77,6 +77,12 @@ class RouterManager(private val context: Context) {
     private val _isExtractingData = MutableStateFlow(false)
     val isExtractingData: StateFlow<Boolean> = _isExtractingData.asStateFlow()
 
+    private val _actionStatus = MutableStateFlow(RouterActionStatus())
+    val actionStatus: StateFlow<RouterActionStatus> = _actionStatus.asStateFlow()
+
+    private val _macFilterRules = MutableStateFlow<List<MacFilterRule>>(emptyList())
+    val macFilterRules: StateFlow<List<MacFilterRule>> = _macFilterRules.asStateFlow()
+
     private var wifiNetwork: Network? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -114,6 +120,16 @@ class RouterManager(private val context: Context) {
 
     fun setExtracting(extracting: Boolean) {
         _isExtractingData.value = extracting
+    }
+
+    fun setActionStatus(isBusy: Boolean, message: String? = null, isError: Boolean = false, markSuccess: Boolean = false) {
+        val prev = _actionStatus.value
+        _actionStatus.value = RouterActionStatus(
+            isBusy = isBusy,
+            message = message,
+            isError = isError,
+            lastSuccessAt = if (markSuccess) timestampNow() else prev.lastSuccessAt
+        )
     }
 
     fun updateGatewayIp(ip: String): Boolean {
@@ -547,8 +563,11 @@ class RouterManager(private val context: Context) {
                 downstreamRateKbps = optNonBlank("downRate") ?: prev.downstreamRateKbps,
                 upstreamRateKbps = optNonBlank("upRate") ?: prev.upstreamRateKbps,
                 maxDownstreamKbps = optNonBlank("maxDown") ?: prev.maxDownstreamKbps,
+                maxUpstreamKbps = optNonBlank("maxUp") ?: prev.maxUpstreamKbps,
                 snrDownDb = snrDown ?: prev.snrDownDb,
+                snrUpDb = optNonBlank("snrUp") ?: prev.snrUpDb,
                 attenuationDownDb = optNonBlank("attDown") ?: prev.attenuationDownDb,
+                attenuationUpDb = optNonBlank("attUp") ?: prev.attenuationUpDb,
                 lineHealthLabel = RouterSecurityHelper.evaluateSnrHealth(snrDown ?: prev.snrDownDb),
                 lastUpdatedAt = timestampNow(),
                 extractionNote = "تم فحص $docsScanned صفحة و$rowsScanned صف بيانات من جلسة الراوتر"
@@ -580,14 +599,54 @@ class RouterManager(private val context: Context) {
                 }
             }
 
+            val macRulesArr = obj.optJSONArray("macRules")
+            if (macRulesArr != null && macRulesArr.length() > 0) {
+                val parsedRules = mutableListOf<MacFilterRule>()
+                for (i in 0 until macRulesArr.length()) {
+                    val r = macRulesArr.optJSONObject(i) ?: continue
+                    val mac = r.optString("mac").trim().uppercase()
+                    if (RouterSecurityHelper.isValidMacAddress(mac)) {
+                        parsedRules.add(MacFilterRule(macAddress = mac, label = r.optString("label").trim()))
+                    }
+                }
+                if (parsedRules.isNotEmpty()) {
+                    _macFilterRules.value = parsedRules
+                }
+            }
+
             val ssid24 = optNonBlank("wifi24Ssid")
             val ssid5 = optNonBlank("wifi5Ssid")
-            val bands = mutableListOf<LiveWifiBand>()
-            if (ssid24 != null) bands.add(LiveWifiBand(bandLabel = "2.4GHz", ssid = ssid24))
-            if (ssid5 != null) bands.add(LiveWifiBand(bandLabel = "5GHz", ssid = ssid5))
-            if (bands.isNotEmpty()) {
-                _liveWifiBands.value = bands
-                logMessage("تم قراءة أسماء شبكات الواي فاي الحقيقية من صفحة الراوتر")
+            val pageBand = optNonBlank("wifiPageBand")
+            val enabledFlag = if (obj.has("wifiEnabled") && !obj.isNull("wifiEnabled")) obj.optBoolean("wifiEnabled") else null
+            val hiddenFlag = if (obj.has("wifiHidden") && !obj.isNull("wifiHidden")) obj.optBoolean("wifiHidden") else null
+            val channelVal = optNonBlank("wifiChannel")
+            val securityVal = optNonBlank("wifiSecurity")
+
+            val bandsMap = _liveWifiBands.value.associateBy { it.bandLabel }.toMutableMap()
+            if (ssid24 != null || pageBand == "2.4GHz") {
+                val existing = bandsMap["2.4GHz"]
+                bandsMap["2.4GHz"] = LiveWifiBand(
+                    bandLabel = "2.4GHz",
+                    ssid = ssid24 ?: existing?.ssid,
+                    enabled = if (pageBand == "2.4GHz" || pageBand == null) (enabledFlag ?: existing?.enabled) else existing?.enabled,
+                    hidden = if (pageBand == "2.4GHz" || pageBand == null) (hiddenFlag ?: existing?.hidden) else existing?.hidden,
+                    channel = if (pageBand == "2.4GHz" || pageBand == null) (channelVal ?: existing?.channel) else existing?.channel,
+                    securityMode = if (pageBand == "2.4GHz" || pageBand == null) (securityVal ?: existing?.securityMode) else existing?.securityMode
+                )
+            }
+            if (ssid5 != null || pageBand == "5GHz") {
+                val existing = bandsMap["5GHz"]
+                bandsMap["5GHz"] = LiveWifiBand(
+                    bandLabel = "5GHz",
+                    ssid = ssid5 ?: existing?.ssid,
+                    enabled = if (pageBand == "5GHz" || pageBand == null) (enabledFlag ?: existing?.enabled) else existing?.enabled,
+                    hidden = if (pageBand == "5GHz" || pageBand == null) (hiddenFlag ?: existing?.hidden) else existing?.hidden,
+                    channel = if (pageBand == "5GHz" || pageBand == null) (channelVal ?: existing?.channel) else existing?.channel,
+                    securityMode = if (pageBand == "5GHz" || pageBand == null) (securityVal ?: existing?.securityMode) else existing?.securityMode
+                )
+            }
+            if (bandsMap.isNotEmpty()) {
+                _liveWifiBands.value = bandsMap.values.sortedBy { it.bandLabel }
             }
 
             logMessage("تم تحديث القراءات الحقيقية من الراوتر (${updatedInfo.extractionNote})")
@@ -687,6 +746,8 @@ class RouterManager(private val context: Context) {
         _liveRouterInfo.value = LiveRouterInfo()
         _connectedDevices.value = emptyList()
         _liveWifiBands.value = emptyList()
+        _macFilterRules.value = emptyList()
+        _actionStatus.value = RouterActionStatus()
         _activeBaseUrl.value = null
         _probeResult.value = null
         _authState.value = RouterAuthState.LoggedOut

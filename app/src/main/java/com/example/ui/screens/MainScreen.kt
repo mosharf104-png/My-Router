@@ -13,9 +13,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
 import com.example.ui.theme.WEPurple
+import kotlinx.coroutines.launch
 
 private enum class MainTab(
     val label: String,
@@ -33,63 +35,73 @@ private enum class MainTab(
 @Composable
 fun MainScreen(
     routerManager: RouterManager,
-    onOpenRouterPage: (RouterPageTarget) -> Unit,
+    sessionEngine: HuaweiSessionEngine,
+    onOpenFallbackPage: (RouterPageTarget) -> Unit,
     onShowDebug: () -> Unit,
     onLogout: (Boolean) -> Unit
 ) {
     var selectedTab by remember { mutableStateOf(MainTab.DASHBOARD) }
     var showLogoutDialog by remember { mutableStateOf(false) }
     var clearCredsOnLogout by remember { mutableStateOf(false) }
+    val actionStatus by routerManager.actionStatus.collectAsState()
+    val coroutineScope = rememberCoroutineScope()
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.systemBars,
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "راوتر وي",
-                            fontWeight = FontWeight.ExtraBold,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = selectedTab.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.85f)
-                        )
+            Column {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "راوتر وي",
+                                fontWeight = FontWeight.ExtraBold,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "${selectedTab.label} • v2.0",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.85f)
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = WEPurple,
+                        titleContentColor = Color.White,
+                        actionIconContentColor = Color.White
+                    ),
+                    actions = {
+                        IconButton(
+                            onClick = {
+                                if (!actionStatus.isBusy) {
+                                    coroutineScope.launch { sessionEngine.syncAllData() }
+                                }
+                            },
+                            enabled = !actionStatus.isBusy,
+                            modifier = Modifier.testTag("topbar_sync_button")
+                        ) {
+                            Icon(Icons.Default.Sync, contentDescription = "مزامنة بيانات الراوتر")
+                        }
+                        IconButton(
+                            onClick = {
+                                clearCredsOnLogout = false
+                                showLogoutDialog = true
+                            },
+                            modifier = Modifier.testTag("topbar_logout_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "تسجيل الخروج")
+                        }
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = WEPurple,
-                    titleContentColor = Color.White,
-                    actionIconContentColor = Color.White
-                ),
-                actions = {
-                    IconButton(
-                        onClick = { onOpenRouterPage(RouterPageTarget.HOME) },
-                        modifier = Modifier.testTag("topbar_open_console_button")
-                    ) {
-                        Icon(
-                            Icons.Default.OpenInBrowser,
-                            contentDescription = "فتح لوحة الراوتر المباشرة"
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            clearCredsOnLogout = false
-                            showLogoutDialog = true
-                        },
-                        modifier = Modifier.testTag("topbar_logout_button")
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Logout,
-                            contentDescription = "تسجيل الخروج"
-                        )
-                    }
+                )
+                if (actionStatus.isBusy) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                 }
-            )
+            }
         },
         bottomBar = {
             NavigationBar(
@@ -100,9 +112,7 @@ fun MainScreen(
                     NavigationBarItem(
                         selected = selectedTab == tab,
                         onClick = { selectedTab = tab },
-                        icon = {
-                            Icon(tab.icon, contentDescription = tab.label)
-                        },
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
                         label = {
                             Text(
                                 text = tab.label,
@@ -124,20 +134,24 @@ fun MainScreen(
             when (selectedTab) {
                 MainTab.DASHBOARD -> DashboardTab(
                     routerManager = routerManager,
-                    onOpenRouterPage = onOpenRouterPage,
+                    sessionEngine = sessionEngine,
+                    onOpenFallbackPage = onOpenFallbackPage,
                     onShowDebug = onShowDebug
                 )
                 MainTab.DEVICES -> DevicesTab(
                     routerManager = routerManager,
-                    onOpenRouterPage = onOpenRouterPage
+                    sessionEngine = sessionEngine,
+                    onOpenFallbackPage = onOpenFallbackPage
                 )
                 MainTab.WIFI -> WifiTab(
                     routerManager = routerManager,
-                    onOpenRouterPage = onOpenRouterPage
+                    sessionEngine = sessionEngine,
+                    onOpenFallbackPage = onOpenFallbackPage
                 )
                 MainTab.SECURITY -> SecurityTab(
                     routerManager = routerManager,
-                    onOpenRouterPage = onOpenRouterPage,
+                    sessionEngine = sessionEngine,
+                    onOpenFallbackPage = onOpenFallbackPage,
                     onLogout = { shouldClear ->
                         clearCredsOnLogout = shouldClear
                         showLogoutDialog = true
@@ -145,7 +159,7 @@ fun MainScreen(
                 )
                 MainTab.ADVANCED -> AdvancedTab(
                     routerManager = routerManager,
-                    onOpenRouterPage = onOpenRouterPage
+                    onOpenRouterPage = onOpenFallbackPage
                 )
             }
         }
@@ -154,30 +168,18 @@ fun MainScreen(
     if (showLogoutDialog) {
         AlertDialog(
             onDismissRequest = { showLogoutDialog = false },
-            icon = {
-                Icon(
-                    Icons.AutoMirrored.Filled.Logout,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error
-                )
-            },
+            icon = { Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
             title = { Text("تسجيل الخروج", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("سيتم إنهاء جلسة الراوتر ومسح ملفات الارتباط (Cookies) من التطبيق.")
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Checkbox(
                             checked = clearCredsOnLogout,
                             onCheckedChange = { clearCredsOnLogout = it },
                             modifier = Modifier.testTag("logout_clear_creds_checkbox")
                         )
-                        Text(
-                            text = "مسح بيانات الدخول المحفوظة أيضًا",
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                        Text("مسح بيانات الدخول المحفوظة أيضًا", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },
@@ -189,14 +191,10 @@ fun MainScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.testTag("confirm_logout_button")
-                ) {
-                    Text("خروج")
-                }
+                ) { Text("خروج") }
             },
             dismissButton = {
-                TextButton(onClick = { showLogoutDialog = false }) {
-                    Text("إلغاء")
-                }
+                TextButton(onClick = { showLogoutDialog = false }) { Text("إلغاء") }
             }
         )
     }

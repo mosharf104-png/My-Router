@@ -20,6 +20,16 @@ sealed class RouterAuthState {
 }
 
 /**
+ * Live status of an in-app background command or sync operation executed against the real router.
+ */
+data class RouterActionStatus(
+    val isBusy: Boolean = false,
+    val message: String? = null,
+    val isError: Boolean = false,
+    val lastSuccessAt: String? = null
+)
+
+/**
  * Real device-side Wi-Fi and LAN network telemetry read from Android ConnectivityManager & LinkProperties.
  */
 data class LocalNetworkSnapshot(
@@ -55,7 +65,7 @@ data class GatewayProbeResult(
 
 /**
  * Real router status extracted strictly from the authenticated Huawei DN8245V-56 session.
- * Null/blank fields mean the router firmware did not expose that metric in the current page.
+ * Null/blank fields mean the router firmware did not expose that metric in the scanned pages.
  */
 data class LiveRouterInfo(
     val isDataLoaded: Boolean = false,
@@ -93,10 +103,10 @@ data class ConnectedDevice(
 )
 
 /**
- * Real Wi-Fi band snapshot read from the authenticated router interface.
+ * Real Wi-Fi band snapshot read from the authenticated Huawei DN8245V-56 interface.
  */
 data class LiveWifiBand(
-    val bandLabel: String,
+    val bandLabel: String, // "2.4GHz" or "5GHz"
     val ssid: String? = null,
     val enabled: Boolean? = null,
     val hidden: Boolean? = null,
@@ -105,21 +115,38 @@ data class LiveWifiBand(
 )
 
 /**
- * Target sections inside the real Huawei DN8245V-56 web interface so buttons open the exact real page.
+ * Real MAC filter entry read from the router's MAC filter page.
+ */
+data class MacFilterRule(
+    val macAddress: String,
+    val label: String = ""
+)
+
+/**
+ * Result of executing a real in-app command inside the persistent authenticated Huawei session.
+ */
+sealed class RouterCommandResult {
+    data class Success(val message: String) : RouterCommandResult()
+    data class SessionExpired(val message: String = "انتهت جلسة الدخول للراوتر. سجل الدخول مجددًا.") : RouterCommandResult()
+    data class Failed(val message: String, val fallbackTarget: RouterPageTarget? = null) : RouterCommandResult()
+}
+
+/**
+ * Target sections inside the real Huawei DN8245V-56 web interface (for background sync & optional fallback).
  */
 enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val candidatePaths: List<String>) {
-    HOME("لوحة الراوتر الرئيسية", listOf("status", "overview", "home", "index"), listOf("/html/amp/wlaninfo/wlaninfo.asp", "/index.asp", "/")),
-    DEVICE_INFO("معلومات الجهاز والخط", listOf("device", "dsl", "wan", "line"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/bbsp/waninfo/waninfo.asp")),
-    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("userdev", "dhcp", "lan", "host", "device"), listOf("/html/bbsp/userdevinfo/userdevinfo.asp", "/html/bbsp/userdevinfo/userdevinfosmart.asp")),
-    WIFI_24("إعدادات واي فاي 2.4GHz", listOf("wlan", "2.4", "wifi", "basic"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp")),
-    WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan", "wifi"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp")),
-    GUEST_WIFI("شبكة الضيوف", listOf("guest", "ssid"), listOf("/html/amp/wlanbasic/WlanGuest.asp", "/html/amp/wlanbasic/WlanBasic.asp")),
+    HOME("لوحة الراوتر الرئيسية", listOf("status", "overview", "home", "index"), listOf("/index.asp", "/html/amp/wlaninfo/wlaninfo.asp", "/")),
+    DEVICE_INFO("معلومات الجهاز والخط", listOf("device info", "device", "dsl", "wan info", "line"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/bbsp/waninfo/waninfo.asp", "/html/amp/dslinfo/dslinfo.asp")),
+    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("user device", "dhcp", "lan device", "connected", "userdev"), listOf("/html/bbsp/userdevinfo/userdevinfo.asp", "/html/bbsp/userdevinfo/userdevinfosmart.asp")),
+    WIFI_24("إعدادات واي فاي 2.4GHz", listOf("2.4g", "wlan basic", "wifi", "wlan"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp")),
+    WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan5", "wlan basic", "wifi"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp")),
+    GUEST_WIFI("شبكة الضيوف", listOf("guest", "ssid2"), listOf("/html/amp/wlanbasic/WlanGuest.asp", "/html/amp/wlanbasic/WlanBasic.asp")),
     WPS("إعدادات WPS", listOf("wps"), listOf("/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlanadv/WlanAdvance.asp")),
-    MAC_FILTER("فلترة عناوين MAC", listOf("mac", "filter"), listOf("/html/bbsp/macfilter/macfilter.asp", "/html/bbsp/wlanmacfilter/wlanmacfilter.asp")),
+    MAC_FILTER("فلترة عناوين MAC", listOf("mac filter", "wlan mac", "mac"), listOf("/html/bbsp/wlanmacfilter/wlanmacfilter.asp", "/html/bbsp/macfilter/macfilter.asp")),
     PARENTAL_CONTROL("الرقابة الأبوية", listOf("parental", "time"), listOf("/html/bbsp/parentalctrl/parentalctrlstatus.asp")),
-    ADMIN_PASSWORD("كلمة مرور المشرف", listOf("account", "password", "admin"), listOf("/html/ssmp/accoutcfg/accountadmin.asp", "/html/ssmp/accoutcfg/account.asp")),
-    DNS_LAN_DHCP("إعدادات LAN و DHCP و DNS", listOf("dhcp", "lan", "dns"), listOf("/html/bbsp/dhcpservercfg/dhcp2.asp", "/html/bbsp/lanaddress/lanaddress.asp")),
-    PORT_FORWARDING("تحويل المنافذ و DMZ", listOf("port", "mapping", "dmz", "upnp"), listOf("/html/bbsp/portmapping/portmapping.asp", "/html/bbsp/dmz/dmz.asp")),
+    ADMIN_PASSWORD("كلمة مرور المشرف", listOf("account", "modify password", "password", "admin"), listOf("/html/ssmp/accoutcfg/accountadmin.asp", "/html/ssmp/accoutcfg/account.asp")),
+    DNS_LAN_DHCP("إعدادات LAN و DHCP و DNS", listOf("dhcp", "lan address", "dns"), listOf("/html/bbsp/dhcpservercfg/dhcp2.asp", "/html/bbsp/lanaddress/lanaddress.asp")),
+    PORT_FORWARDING("تحويل المنافذ و DMZ", listOf("port mapping", "port forward", "dmz", "upnp"), listOf("/html/bbsp/portmapping/portmapping.asp", "/html/bbsp/dmz/dmz.asp")),
     REBOOT("إعادة تشغيل الراوتر", listOf("reboot", "reset", "restart"), listOf("/html/ssmp/reset/reset.asp")),
     BACKUP_RESTORE("النسخ الاحتياطي والاستعادة", listOf("cfgfile", "backup", "restore"), listOf("/html/ssmp/cfgfile/cfgfile.asp"))
 }

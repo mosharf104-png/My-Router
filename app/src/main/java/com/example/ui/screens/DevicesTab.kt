@@ -21,18 +21,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.router.ConnectedDevice
+import com.example.router.HuaweiSessionEngine
+import com.example.router.RouterCommandResult
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
 import com.example.ui.theme.Band24Color
 import com.example.ui.theme.Band5Color
+import kotlinx.coroutines.launch
 
 @Composable
 fun DevicesTab(
     routerManager: RouterManager,
-    onOpenRouterPage: (RouterPageTarget) -> Unit
+    sessionEngine: HuaweiSessionEngine,
+    onOpenFallbackPage: (RouterPageTarget) -> Unit
 ) {
     val devices by routerManager.connectedDevices.collectAsState()
+    val actionStatus by routerManager.actionStatus.collectAsState()
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+
+    var deviceToBlock by remember { mutableStateOf<ConnectedDevice?>(null) }
 
     Column(
         modifier = Modifier
@@ -53,25 +61,27 @@ fun DevicesTab(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = if (devices.isEmpty()) {
-                        "لا توجد بيانات مقروءة بعد"
-                    } else {
-                        "تم استخراج ${devices.size} جهاز فعليًا من الراوتر"
-                    },
+                    text = if (devices.isEmpty()) "اضغط تحديث لسحب القائمة الحقيقية"
+                    else "متصل الآن: ${devices.size} جهاز حقيقي",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             FilledTonalButton(
-                onClick = { onOpenRouterPage(RouterPageTarget.CONNECTED_DEVICES) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("devices_open_live_button"),
+                onClick = {
+                    if (!actionStatus.isBusy) {
+                        coroutineScope.launch {
+                            sessionEngine.refreshSection(RouterPageTarget.CONNECTED_DEVICES)
+                        }
+                    }
+                },
+                enabled = !actionStatus.isBusy,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("devices_sync_button"),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("قراءة الجدول")
+                Text("تحديث")
             }
         }
 
@@ -82,39 +92,39 @@ fun DevicesTab(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(24.dp),
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Icon(
-                        Icons.Default.DevicesOther,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(52.dp)
-                    )
+                    Icon(Icons.Default.DevicesOther, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(52.dp))
+                    Text("لا توجد أجهزة مقروءة بعد", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "لا توجد أجهزة وهمية معروضة",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "لإظهار الأجهزة الحقيقية المتصلة براوترك الآن (الاسم، عنوان IP، وعنوان MAC)، افتح جدول الأجهزة داخل جلسة الراوتر وسيستخرجها التطبيق تلقائيًا.",
+                        text = "اضغط الزر بالأسفل ليسحب التطبيق قائمة الأجهزة المتصلة فعليًا (الاسم وIP وMAC) ويعرضها هنا مباشرة.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
                     Button(
-                        onClick = { onOpenRouterPage(RouterPageTarget.CONNECTED_DEVICES) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
+                        onClick = {
+                            if (!actionStatus.isBusy) {
+                                coroutineScope.launch {
+                                    sessionEngine.refreshSection(RouterPageTarget.CONNECTED_DEVICES)
+                                }
+                            }
+                        },
+                        enabled = !actionStatus.isBusy,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Default.OpenInBrowser, contentDescription = null)
+                        Icon(Icons.Default.Sync, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("فتح جدول الأجهزة الحقيقي", fontWeight = FontWeight.Bold)
+                        Text("سحب الأجهزة الآن داخل التطبيق", fontWeight = FontWeight.Bold)
+                    }
+                    TextButton(
+                        onClick = { onOpenFallbackPage(RouterPageTarget.CONNECTED_DEVICES) },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("عرض الجدول الأصلي (احتياطي)")
                     }
                 }
             }
@@ -126,24 +136,59 @@ fun DevicesTab(
                 items(devices, key = { it.macAddress }) { device ->
                     DeviceCard(
                         device = device,
+                        busy = actionStatus.isBusy,
                         onCopy = { value, label ->
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
                             Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
                         },
-                        onManageAccess = { onOpenRouterPage(RouterPageTarget.MAC_FILTER) }
+                        onBlock = { deviceToBlock = device }
                     )
                 }
             }
         }
+    }
+
+    deviceToBlock?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deviceToBlock = null },
+            icon = { Icon(Icons.Default.Block, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("حظر الجهاز داخل الراوتر", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("سيضيف التطبيق عنوان MAC التالي إلى قائمة الحظر (MAC Filter) داخل راوترك مباشرة:\n${target.name}\n${target.macAddress}")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deviceToBlock = null
+                        coroutineScope.launch {
+                            val res = sessionEngine.blockDeviceMac(target.macAddress)
+                            val msg = when (res) {
+                                is RouterCommandResult.Success -> res.message
+                                is RouterCommandResult.Failed -> res.message
+                                is RouterCommandResult.SessionExpired -> res.message
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("تأكيد الحظر")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deviceToBlock = null }) { Text("إلغاء") }
+            }
+        )
     }
 }
 
 @Composable
 private fun DeviceCard(
     device: ConnectedDevice,
+    busy: Boolean,
     onCopy: (String, String) -> Unit,
-    onManageAccess: () -> Unit
+    onBlock: () -> Unit
 ) {
     val badgeColor = when (device.connectionType) {
         "5GHz" -> Band5Color
@@ -157,10 +202,7 @@ private fun DeviceCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -176,11 +218,7 @@ private fun DeviceCard(
                         contentDescription = null,
                         tint = badgeColor
                     )
-                    Text(
-                        text = device.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text(text = device.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
                 Surface(color = badgeColor, shape = RoundedCornerShape(8.dp)) {
                     Text(
@@ -192,45 +230,34 @@ private fun DeviceCard(
                     )
                 }
             }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "IP: ${device.ipAddress}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "MAC: ${device.macAddress}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(text = "IP: ${device.ipAddress}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(text = "MAC: ${device.macAddress}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(
-                    onClick = { onCopy(device.macAddress, "عنوان MAC") },
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
+                TextButton(onClick = { onCopy(device.macAddress, "عنوان MAC") }, modifier = Modifier.heightIn(min = 48.dp)) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("نسخ MAC")
                 }
                 Spacer(modifier = Modifier.width(4.dp))
                 FilledTonalButton(
-                    onClick = onManageAccess,
+                    onClick = onBlock,
+                    enabled = !busy,
                     modifier = Modifier.heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
                 ) {
                     Icon(Icons.Default.Block, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("إدارة الحظر")
+                    Text("حظر الجهاز")
                 }
             }
         }
