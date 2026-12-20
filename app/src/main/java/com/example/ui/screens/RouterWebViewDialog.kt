@@ -346,7 +346,12 @@ fun RouterWebViewDialog(
                                 ) {
                                     super.onReceivedError(view, request, error)
                                     if (request?.isForMainFrame == true) {
-                                        routerManager.logMessage("خطأ في تحميل صفحة الراوتر: ${error?.description}")
+                                        val desc = error?.description?.toString() ?: "خطأ غير معروف"
+                                        routerManager.logMessage("خطأ في تحميل صفحة الراوتر: $desc")
+                                        if (desc.contains("LOCAL_NETWORK_PERMISSION", ignoreCase = true)) {
+                                            routerManager.refreshLocalNetworkSnapshot()
+                                            statusToast = "مطلوب إذن الوصول للشبكة المحلية (أندرويد 17) من إعدادات التطبيق"
+                                        }
                                     }
                                 }
                             }

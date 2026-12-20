@@ -26,6 +26,7 @@ data class LocalNetworkSnapshot(
     val isWifiConnected: Boolean = false,
     val isCellularOnly: Boolean = false,
     val isVpnActive: Boolean = false,
+    val hasLocalNetworkPermission: Boolean = true,
     val hasActiveNetwork: Boolean = false,
     val gatewayIp: String = "192.168.1.1",
     val localIp: String? = null,

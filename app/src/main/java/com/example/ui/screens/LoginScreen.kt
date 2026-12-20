@@ -1,9 +1,13 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
+import android.provider.Settings
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -11,6 +15,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -20,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,6 +36,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -37,6 +46,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.example.router.HuaweiJsScripts
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
@@ -88,7 +99,65 @@ fun LoginScreen(
     var isConnecting by remember { mutableStateOf(false) }
     var attemptNonce by remember { mutableIntStateOf(0) }
 
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
+
+    var pendingActionAfterPerm by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var permissionDeniedOnce by remember { mutableStateOf(false) }
+
+    val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        routerManager.refreshLocalNetworkSnapshot()
+        if (granted) {
+            permissionDeniedOnce = false
+            routerManager.logMessage("تم منح إذن الوصول إلى الشبكة المحلية بنجاح")
+            val pending = pendingActionAfterPerm
+            pendingActionAfterPerm = null
+            pending?.invoke()
+        } else {
+            permissionDeniedOnce = true
+            pendingActionAfterPerm = null
+            isConnecting = false
+            routerManager.setAuthState(
+                RouterAuthState.Error(
+                    "يجب السماح بإذن «الشبكة المحلية / الأجهزة القريبة» حتى يتمكن التطبيق من الوصول إلى راوتر WE على أندرويد 17."
+                )
+            )
+            routerManager.logMessage("رفض المستخدم إذن ACCESS_LOCAL_NETWORK")
+        }
+    }
+
+    fun openAppSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            )
+            context.startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun ensureLocalNetworkPermissionThen(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= 37 && !routerManager.hasLocalNetworkPermission()) {
+            pendingActionAfterPerm = action
+            localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        } else {
+            action()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                routerManager.refreshLocalNetworkSnapshot()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(detectedGateway) {
         if (!isConnecting && gatewayInput.isBlank()) {
@@ -231,6 +300,11 @@ fun LoginScreen(
         }
         if (passwordInput.isBlank()) {
             routerManager.setAuthState(RouterAuthState.Error("يرجى إدخال كلمة مرور صفحة الراوتر (مطبوعة على الملصق الخلفي)"))
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= 37 && !routerManager.hasLocalNetworkPermission()) {
+            ensureLocalNetworkPermissionThen { startRealLogin(forceHttp) }
             return
         }
 
@@ -500,6 +574,72 @@ fun LoginScreen(
                             }
                         }
 
+                        // Android 17 Local Network Permission Card
+                        AnimatedVisibility(visible = !snapshot.hasLocalNetworkPermission) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.AdminPanelSettings,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = "مطلوب إذن الوصول للشبكة المحلية (أندرويد 17)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    Text(
+                                        text = "يمنع نظام أندرويد 17 الوصول إلى عنوان الراوتر 192.168.1.1 بدون موافقتك على إذن الشبكة المحلية (الأجهزة القريبة).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        textAlign = TextAlign.Start
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                ensureLocalNetworkPermissionThen {}
+                                            },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("grant_local_network_button"),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("منح الإذن", fontWeight = FontWeight.Bold)
+                                        }
+                                        if (permissionDeniedOnce) {
+                                            OutlinedButton(
+                                                onClick = { openAppSettings() },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("open_app_settings_button"),
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) {
+                                                Text("إعدادات التطبيق")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Gateway IP Field + Auto Detect
                         OutlinedTextField(
                             value = gatewayInput,
@@ -669,7 +809,7 @@ fun LoginScreen(
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text("جارِ الاتصال بالراوتر...", fontWeight = FontWeight.Bold)
                             } else {
-                                Icon(Icons.Default.Login, contentDescription = null)
+                                Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("اتصال وتسجيل الدخول", fontWeight = FontWeight.Bold)
                             }
@@ -696,9 +836,11 @@ fun LoginScreen(
                             onClick = {
                                 val host = gatewayInput.trim()
                                 if (RouterSecurityHelper.isValidPrivateLanIp(host)) {
-                                    routerManager.updateGatewayIp(host)
-                                    val url = probeResult?.preferredUrl ?: "http://$host"
-                                    onOpenManualConsole(url, RouterPageTarget.HOME)
+                                    ensureLocalNetworkPermissionThen {
+                                        routerManager.updateGatewayIp(host)
+                                        val url = probeResult?.preferredUrl ?: "http://$host"
+                                        onOpenManualConsole(url, RouterPageTarget.HOME)
+                                    }
                                 } else {
                                     routerManager.setAuthState(
                                         RouterAuthState.Error("أدخل عنوان IP صحيح للراوتر أولًا (مثل 192.168.1.1)")
@@ -864,6 +1006,17 @@ fun LoginScreen(
                                         if (request?.isForMainFrame == true) {
                                             val desc = error?.description?.toString() ?: "خطأ غير معروف"
                                             routerManager.logMessage("خطأ في تحميل صفحة الدخول: $desc")
+                                            if (desc.contains("LOCAL_NETWORK_PERMISSION", ignoreCase = true)) {
+                                                isConnecting = false
+                                                loginAttemptUrl = null
+                                                routerManager.refreshLocalNetworkSnapshot()
+                                                routerManager.setAuthState(
+                                                    RouterAuthState.Error(
+                                                        "يحتاج التطبيق إلى إذن الوصول للشبكة المحلية (أندرويد 17). اضغط «منح الإذن» بالأعلى أو فعّله من إعدادات التطبيق ثم أعد المحاولة."
+                                                    )
+                                                )
+                                                return
+                                            }
                                             if (!triedHttpFallback && loginAttemptUrl?.startsWith("https://") == true) {
                                                 triedHttpFallback = true
                                                 val httpUrl = "http://${gatewayInput.trim()}"

@@ -1,6 +1,8 @@
 package com.example.router
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -13,6 +15,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import android.webkit.CookieManager
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -174,13 +177,32 @@ class RouterManager(private val context: Context) {
     }
 
     /**
+     * Checks whether the app holds ACCESS_LOCAL_NETWORK on Android 17 (API 37+).
+     * Always returns true on older Android versions where LAN access is covered by INTERNET.
+     */
+    fun hasLocalNetworkPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 37) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_LOCAL_NETWORK
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    /**
      * Reads real active Wi-Fi state, gateway IP, local device IP, DNS servers, and link speed.
      */
     @Suppress("DEPRECATION")
     fun refreshLocalNetworkSnapshot(): LocalNetworkSnapshot {
+        val hasLocalNetPerm = hasLocalNetworkPermission()
         val cm = connectivityManager
         if (cm == null) {
-            val empty = LocalNetworkSnapshot(lastCheckedTime = timestampNow())
+            val empty = LocalNetworkSnapshot(
+                hasLocalNetworkPermission = hasLocalNetPerm,
+                lastCheckedTime = timestampNow()
+            )
             _networkSnapshot.value = empty
             return empty
         }
@@ -283,6 +305,7 @@ class RouterManager(private val context: Context) {
             isWifiConnected = isWifiConnected,
             isCellularOnly = isCellularOnly,
             isVpnActive = isVpnActive,
+            hasLocalNetworkPermission = hasLocalNetPerm,
             hasActiveNetwork = activeNetwork != null || isWifiConnected,
             gatewayIp = finalGateway,
             localIp = localIp,
@@ -318,6 +341,17 @@ class RouterManager(private val context: Context) {
         }
 
         val snapshot = refreshLocalNetworkSnapshot()
+        if (!snapshot.hasLocalNetworkPermission) {
+            val msg = "يحتاج التطبيق إلى إذن الوصول إلى الشبكة المحلية (Local Network) للتواصل مع الراوتر $cleanIp على أندرويد 17."
+            logMessage(msg)
+            val result = GatewayProbeResult(
+                gatewayIp = cleanIp,
+                diagnosticDetail = "missing:ACCESS_LOCAL_NETWORK",
+                errorMessage = msg
+            )
+            _probeResult.value = result
+            return@withContext result
+        }
         if (!snapshot.isWifiConnected) {
             val msg = if (snapshot.isCellularOnly) {
                 "الهاتف متصل ببيانات الموبايل فقط. يرجى الاتصال بشبكة واي فاي الراوتر أولًا."
