@@ -1,0 +1,895 @@
+package com.example.ui.screens
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.router.HuaweiJsScripts
+import com.example.router.RouterAuthState
+import com.example.router.RouterManager
+import com.example.router.RouterPageTarget
+import com.example.router.RouterSecurityHelper
+import com.example.router.SslErrorPrompt
+import com.example.ui.theme.StatusOffline
+import com.example.ui.theme.StatusOnline
+import com.example.ui.theme.StatusWarning
+import com.example.ui.theme.WEPurple
+import com.example.ui.theme.WEPurpleDark
+import com.example.ui.theme.WEPurpleLight
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.json.JSONTokener
+
+/**
+ * Real Login Screen for WE Egypt Huawei DN8245V-56.
+ * Performs actual Wi-Fi detection, gateway TCP reachability checks, SSL validation with explicit
+ * user consent for local self-signed certificates, and real authentication against the router web UI.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun LoginScreen(
+    routerManager: RouterManager,
+    onAuthenticated: () -> Unit,
+    onOpenManualConsole: (String, RouterPageTarget) -> Unit,
+    onShowDebug: () -> Unit
+) {
+    val snapshot by routerManager.networkSnapshot.collectAsState()
+    val detectedGateway by routerManager.gatewayIp.collectAsState()
+    val authState by routerManager.authState.collectAsState()
+    val probeResult by routerManager.probeResult.collectAsState()
+
+    val saved = remember { routerManager.loadCredentials() }
+    var gatewayInput by remember { mutableStateOf(saved.host.ifBlank { detectedGateway }) }
+    var usernameInput by remember { mutableStateOf(saved.username.ifBlank { "admin" }) }
+    var passwordInput by remember { mutableStateOf(saved.password) }
+    var rememberCredentials by remember { mutableStateOf(saved.rememberEnabled) }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var hasSavedCreds by remember { mutableStateOf(saved.rememberEnabled && saved.password.isNotEmpty()) }
+
+    var pendingSslError by remember { mutableStateOf<SslErrorPrompt?>(null) }
+    var authWebView by remember { mutableStateOf<WebView?>(null) }
+    var loginAttemptUrl by remember { mutableStateOf<String?>(null) }
+    var triedHttpFallback by remember { mutableStateOf(false) }
+    var submittedOnce by remember { mutableStateOf(false) }
+    var isConnecting by remember { mutableStateOf(false) }
+    var attemptNonce by remember { mutableIntStateOf(0) }
+
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(detectedGateway) {
+        if (!isConnecting && gatewayInput.isBlank()) {
+            gatewayInput = detectedGateway
+        }
+    }
+
+    // 25-second timeout guard for the real router login handshake
+    LaunchedEffect(attemptNonce, isConnecting) {
+        if (isConnecting && attemptNonce > 0) {
+            val startNonce = attemptNonce
+            delay(25_000)
+            if (isConnecting && attemptNonce == startNonce && pendingSslError == null) {
+                isConnecting = false
+                loginAttemptUrl = null
+                routerManager.setAuthState(
+                    RouterAuthState.Error(
+                        message = "انتهت مهلة الاتصال بالراوتر (25 ثانية). تأكد من الاتصال بنفس شبكة الواي فاي وصحة كلمة المرور، أو افتح صفحة الراوتر يدويًا.",
+                        canRetryWithHttp = !triedHttpFallback
+                    )
+                )
+                routerManager.logMessage("انتهت مهلة محاولة تسجيل الدخول التلقائية (25s)")
+            }
+        }
+    }
+
+    // Helper: inspect the current WebView page after submit/load
+    fun inspectAuthPage(wv: WebView, host: String, baseUrl: String) {
+        wv.evaluateJavascript(HuaweiJsScripts.DETECT_PAGE_STATE_JS) { raw ->
+            if (!isConnecting && authState !is RouterAuthState.SubmittingCredentials && authState !is RouterAuthState.LoadingLoginPage) {
+                return@evaluateJavascript
+            }
+            try {
+                val jsonText = if (raw != null && raw.startsWith("\"")) {
+                    JSONTokener(raw).nextValue()?.toString() ?: "{}"
+                } else {
+                    raw ?: "{}"
+                }
+                val obj = JSONObject(jsonText)
+                val status = obj.optString("status", "unknown")
+                val errText = obj.optString("errorText", "").trim()
+
+                when {
+                    status == "authenticated" -> {
+                        routerManager.logMessage("تم التحقق من نجاح تسجيل الدخول للراوتر ($host)")
+                        if (rememberCredentials) {
+                            routerManager.saveCredentials(host, usernameInput, passwordInput)
+                            hasSavedCreds = true
+                        }
+                        // Extract initial real data before entering dashboard
+                        wv.evaluateJavascript(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS) { dataRaw ->
+                            routerManager.applyExtractedRouterJson(dataRaw)
+                            isConnecting = false
+                            loginAttemptUrl = null
+                            routerManager.setAuthState(
+                                RouterAuthState.Authenticated(
+                                    gatewayIp = host,
+                                    baseUrl = baseUrl,
+                                    username = usernameInput.trim()
+                                )
+                            )
+                            onAuthenticated()
+                        }
+                    }
+
+                    submittedOnce && errText.isNotBlank() -> {
+                        isConnecting = false
+                        loginAttemptUrl = null
+                        routerManager.logMessage("رفض الراوتر بيانات الدخول: $errText")
+                        routerManager.setAuthState(
+                            RouterAuthState.Error("فشل تسجيل الدخول: $errText")
+                        )
+                    }
+
+                    status == "login" && !submittedOnce -> {
+                        submittedOnce = true
+                        routerManager.setAuthState(RouterAuthState.SubmittingCredentials(host))
+                        routerManager.logMessage("تم اكتشاف صفحة دخول الراوتر، جارِ إرسال البيانات بأمان...")
+                        val js = HuaweiJsScripts.buildLoginScript(usernameInput.trim(), passwordInput, autoSubmit = true)
+                        wv.evaluateJavascript(js) { submitRaw ->
+                            routerManager.logMessage("نتيجة ملء وإرسال نموذج الدخول: ${submitRaw ?: "ok"}")
+                            // Poll briefly after submit for JS-driven redirect/login response
+                            coroutineScope.launch {
+                                delay(2500)
+                                if (isConnecting) inspectAuthPage(wv, host, baseUrl)
+                                delay(3500)
+                                if (isConnecting) {
+                                    wv.evaluateJavascript(HuaweiJsScripts.DETECT_PAGE_STATE_JS) { secondRaw ->
+                                        val clean2 = try {
+                                            if (secondRaw != null && secondRaw.startsWith("\"")) {
+                                                JSONTokener(secondRaw).nextValue()?.toString() ?: "{}"
+                                            } else secondRaw ?: "{}"
+                                        } catch (_: Exception) { "{}" }
+                                        val o2 = try { JSONObject(clean2) } catch (_: Exception) { JSONObject() }
+                                        val st2 = o2.optString("status", "unknown")
+                                        val er2 = o2.optString("errorText", "").trim()
+                                        if (st2 == "authenticated") {
+                                            inspectAuthPage(wv, host, baseUrl)
+                                        } else if (isConnecting) {
+                                            isConnecting = false
+                                            loginAttemptUrl = null
+                                            val msg = if (er2.isNotBlank()) {
+                                                "فشل تسجيل الدخول: $er2"
+                                            } else {
+                                                "لم يؤكد الراوتر تسجيل الدخول. تحقق من اسم المستخدم وكلمة المرور المطبوعة خلف الراوتر، أو استخدم زر فتح صفحة الراوتر يدويًا."
+                                            }
+                                            routerManager.setAuthState(RouterAuthState.Error(msg))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    submittedOnce && status == "login" -> {
+                        isConnecting = false
+                        loginAttemptUrl = null
+                        routerManager.setAuthState(
+                            RouterAuthState.Error("بيانات الدخول غير صحيحة أو أن صفحة الراوتر تتطلب رمز تحقق (Captcha). جرّب فتح صفحة الراوتر يدويًا.")
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                routerManager.logMessage("خطأ أثناء فحص حالة تسجيل الدخول: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    fun startRealLogin(forceHttp: Boolean = false) {
+        val host = gatewayInput.trim()
+        if (!RouterSecurityHelper.isValidPrivateLanIp(host)) {
+            routerManager.setAuthState(
+                RouterAuthState.Error("يرجى إدخال عنوان شبكة محلية صحيح للراوتر (مثل 192.168.1.1)")
+            )
+            return
+        }
+        if (usernameInput.isBlank()) {
+            routerManager.setAuthState(RouterAuthState.Error("يرجى إدخال اسم المستخدم"))
+            return
+        }
+        if (passwordInput.isBlank()) {
+            routerManager.setAuthState(RouterAuthState.Error("يرجى إدخال كلمة مرور صفحة الراوتر (مطبوعة على الملصق الخلفي)"))
+            return
+        }
+
+        routerManager.updateGatewayIp(host)
+        submittedOnce = false
+        triedHttpFallback = forceHttp
+        isConnecting = true
+        attemptNonce++
+        routerManager.setAuthState(RouterAuthState.CheckingNetwork(host))
+
+        coroutineScope.launch {
+            val probe = routerManager.probeGateway(host)
+            val targetUrl = when {
+                forceHttp && probe.httpReachable -> "http://$host"
+                probe.preferredUrl != null -> probe.preferredUrl
+                else -> null
+            }
+            if (targetUrl == null) {
+                isConnecting = false
+                routerManager.setAuthState(
+                    RouterAuthState.Error(
+                        probe.errorMessage ?: "تعذر الوصول إلى الراوتر على العنوان $host"
+                    )
+                )
+                return@launch
+            }
+            triedHttpFallback = targetUrl.startsWith("http://")
+            routerManager.setAuthState(RouterAuthState.LoadingLoginPage(targetUrl))
+            loginAttemptUrl = targetUrl
+            authWebView?.loadUrl(targetUrl)
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.safeDrawing
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // Hero Brand Card
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 560.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(
+                            Brush.linearGradient(
+                                colors = listOf(WEPurpleDark, WEPurple, WEPurpleLight)
+                            )
+                        )
+                        .padding(24.dp)
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Router,
+                                contentDescription = "شعار راوتر وي",
+                                tint = Color.White,
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
+                        Text(
+                            text = "راوتر وي",
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White
+                        )
+                        Text(
+                            text = "تحكم حقيقي ومباشر في Huawei DN8245V-56",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.88f),
+                            textAlign = TextAlign.Center
+                        )
+
+                        // Live Wi-Fi status pill
+                        val pillColor = when {
+                            snapshot.isWifiConnected -> StatusOnline
+                            snapshot.isCellularOnly -> StatusWarning
+                            else -> StatusOffline
+                        }
+                        val pillText = when {
+                            snapshot.isWifiConnected ->
+                                "متصل بالواي فاي • ${snapshot.localIp ?: "LAN"}" +
+                                    (snapshot.wifiLinkSpeedMbps?.let { " • $it Mbps" } ?: "")
+                            snapshot.isCellularOnly -> "بيانات الموبايل فقط — اتصل بالواي فاي"
+                            else -> "غير متصل بشبكة واي فاي"
+                        }
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.25f),
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(pillColor)
+                                )
+                                Text(
+                                    text = pillText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Real Login Form Card
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 560.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = "تسجيل الدخول للراوتر",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "يتصل مباشرة بصفحة إدارة الراوتر المحلية",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        // Cellular-only real warning
+                        AnimatedVisibility(visible = !snapshot.isWifiConnected) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.WifiOff,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = if (snapshot.isCellularOnly) {
+                                            "أنت تستخدم بيانات الموبايل فقط. لن يعمل الاتصال بعنوان الراوتر المحلي إلا بعد الاتصال بشبكة الواي فاي."
+                                        } else {
+                                            "فعّل الواي فاي واتصل بشبكة راوتر WE قبل الضغط على اتصال."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        }
+
+                        // Gateway IP Field + Auto Detect
+                        OutlinedTextField(
+                            value = gatewayInput,
+                            onValueChange = { gatewayInput = it.trim() },
+                            label = { Text("عنوان IP للراوتر (Gateway)") },
+                            placeholder = { Text("192.168.1.1") },
+                            leadingIcon = { Icon(Icons.Default.Dns, contentDescription = null) },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        val refreshed = routerManager.refreshLocalNetworkSnapshot()
+                                        gatewayInput = refreshed.gatewayIp
+                                    },
+                                    modifier = Modifier.testTag("detect_gateway_button")
+                                ) {
+                                    Icon(Icons.Default.MyLocation, contentDescription = "اكتشاف البوابة تلقائيًا")
+                                }
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("gateway_ip_input"),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+
+                        // Username Field
+                        OutlinedTextField(
+                            value = usernameInput,
+                            onValueChange = { usernameInput = it },
+                            label = { Text("اسم المستخدم") },
+                            placeholder = { Text("admin") },
+                            leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("router_username_input"),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+
+                        // Password Field
+                        OutlinedTextField(
+                            value = passwordInput,
+                            onValueChange = { passwordInput = it },
+                            label = { Text("كلمة مرور صفحة الراوتر") },
+                            placeholder = { Text("مطبوعة خلف الراوتر (Web Password)") },
+                            leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                            trailingIcon = {
+                                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                    Icon(
+                                        imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = if (passwordVisible) "إخفاء كلمة المرور" else "إظهار كلمة المرور"
+                                    )
+                                }
+                            },
+                            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("router_password_input"),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+
+                        // Remember / Clear encrypted credentials
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Checkbox(
+                                    checked = rememberCredentials,
+                                    onCheckedChange = { rememberCredentials = it },
+                                    modifier = Modifier.testTag("remember_credentials_checkbox")
+                                )
+                                Text(
+                                    text = "حفظ بيانات الدخول مشفرة",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                            if (hasSavedCreds) {
+                                TextButton(
+                                    onClick = {
+                                        routerManager.clearSavedCredentials()
+                                        passwordInput = ""
+                                        hasSavedCreds = false
+                                        rememberCredentials = false
+                                    },
+                                    modifier = Modifier.testTag("clear_credentials_button")
+                                ) {
+                                    Text("مسح", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+
+                        // Real status / error feedback
+                        val statusBanner: Pair<String, Color>? = when (val st = authState) {
+                            is RouterAuthState.CheckingNetwork ->
+                                "جارِ فحص الاتصال بالشبكة والبوابة ${st.gatewayIp}..." to MaterialTheme.colorScheme.primary
+                            is RouterAuthState.LoadingLoginPage ->
+                                "تم العثور على الراوتر — جارِ تحميل صفحة الدخول (${st.url})..." to MaterialTheme.colorScheme.primary
+                            is RouterAuthState.AwaitingSslConsent ->
+                                "بانتظار موافقتك على شهادة الأمان المحلية للراوتر (${st.host})" to StatusWarning
+                            is RouterAuthState.SubmittingCredentials ->
+                                "جارِ التحقق من بيانات الدخول لدى الراوتر..." to MaterialTheme.colorScheme.primary
+                            is RouterAuthState.Error ->
+                                st.message to MaterialTheme.colorScheme.error
+                            else -> null
+                        }
+
+                        if (statusBanner != null) {
+                            Surface(
+                                color = statusBanner.second.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (isConnecting) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = statusBanner.second
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = statusBanner.second
+                                        )
+                                    }
+                                    Text(
+                                        text = statusBanner.first,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = statusBanner.second
+                                    )
+                                }
+                            }
+                        }
+
+                        // Primary Connect Button
+                        Button(
+                            onClick = { startRealLogin(forceHttp = false) },
+                            enabled = !isConnecting,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .testTag("login_connect_button"),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                        ) {
+                            if (isConnecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.5.dp
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("جارِ الاتصال بالراوتر...", fontWeight = FontWeight.Bold)
+                            } else {
+                                Icon(Icons.Default.Login, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("اتصال وتسجيل الدخول", fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        // Retry over HTTP if HTTPS failed
+                        val currentErr = authState as? RouterAuthState.Error
+                        if (currentErr?.canRetryWithHttp == true && !isConnecting) {
+                            OutlinedButton(
+                                onClick = { startRealLogin(forceHttp = true) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("إعادة المحاولة عبر HTTP")
+                            }
+                        }
+
+                        // Open real router login page manually (for captcha / firmware variants)
+                        OutlinedButton(
+                            onClick = {
+                                val host = gatewayInput.trim()
+                                if (RouterSecurityHelper.isValidPrivateLanIp(host)) {
+                                    routerManager.updateGatewayIp(host)
+                                    val url = probeResult?.preferredUrl ?: "http://$host"
+                                    onOpenManualConsole(url, RouterPageTarget.HOME)
+                                } else {
+                                    routerManager.setAuthState(
+                                        RouterAuthState.Error("أدخل عنوان IP صحيح للراوتر أولًا (مثل 192.168.1.1)")
+                                    )
+                                }
+                            },
+                            enabled = !isConnecting,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("open_manual_router_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.OpenInBrowser, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("فتح صفحة الراوتر مباشرة")
+                        }
+                    }
+                }
+
+                // Helpful hint card for real WE users
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 560.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "أين أجد بيانات الدخول؟",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = "ستجد اسم المستخدم (عادةً admin) وكلمة مرور الدخول مطبوعة على الملصق خلف راوتر Huawei DN8245V-56. تُحفظ البيانات مشفرة داخل جهازك فقط ولا تغادر شبكتك المحلية.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // Diagnostics link
+                TextButton(
+                    onClick = onShowDebug,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("login_debug_button")
+                ) {
+                    Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("تفاصيل التشخيص والاتصال")
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            // Hidden real WebView session engine used ONLY for authenticating directly with the router
+            if (loginAttemptUrl != null) {
+                Box(
+                    modifier = Modifier
+                        .size(1.dp)
+                        .alpha(0f)
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                authWebView = this
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.setGeolocationEnabled(false)
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.loadsImagesAutomatically = false
+
+                                webChromeClient = WebChromeClient()
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val uri: Uri = request?.url ?: return true
+                                        val scheme = uri.scheme?.lowercase() ?: ""
+                                        if (scheme != "http" && scheme != "https") return true
+                                        return !RouterSecurityHelper.isTrustedLocalHost(
+                                            uri.host,
+                                            gatewayInput.trim()
+                                        )
+                                    }
+
+                                    override fun onPageStarted(
+                                        view: WebView?,
+                                        url: String?,
+                                        favicon: Bitmap?
+                                    ) {
+                                        super.onPageStarted(view, url, favicon)
+                                        routerManager.logMessage("بدء تحميل صفحة الدخول: ${url ?: ""}")
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        if (view == null) return
+                                        val base = loginAttemptUrl ?: "http://${gatewayInput.trim()}"
+                                        routerManager.logMessage("اكتمل تحميل صفحة الراوتر")
+                                        coroutineScope.launch {
+                                            delay(600)
+                                            inspectAuthPage(view, gatewayInput.trim(), base)
+                                        }
+                                    }
+
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: SslErrorHandler?,
+                                        error: SslError?
+                                    ) {
+                                        if (handler == null) return
+                                        val failingUrl = error?.url ?: loginAttemptUrl ?: ""
+                                        val parsedHost = Uri.parse(failingUrl).host ?: ""
+                                        if (RouterSecurityHelper.isTrustedLocalHost(parsedHost, gatewayInput.trim())) {
+                                            routerManager.setAuthState(
+                                                RouterAuthState.AwaitingSslConsent(
+                                                    host = parsedHost,
+                                                    errorCode = error?.primaryError ?: SslError.SSL_UNTRUSTED,
+                                                    url = failingUrl
+                                                )
+                                            )
+                                            pendingSslError = SslErrorPrompt(
+                                                primaryError = error?.primaryError ?: SslError.SSL_UNTRUSTED,
+                                                url = failingUrl,
+                                                host = parsedHost,
+                                                handler = handler
+                                            )
+                                            routerManager.logMessage("تم رصد شهادة SSL محلية للراوتر على $parsedHost — بانتظار موافقة المستخدم")
+                                        } else {
+                                            handler.cancel()
+                                            routerManager.logMessage("تم رفض شهادة SSL غير موثوقة على نطاق غير محلي")
+                                        }
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?
+                                    ) {
+                                        super.onReceivedError(view, request, error)
+                                        if (request?.isForMainFrame == true) {
+                                            val desc = error?.description?.toString() ?: "خطأ غير معروف"
+                                            routerManager.logMessage("خطأ في تحميل صفحة الدخول: $desc")
+                                            if (!triedHttpFallback && loginAttemptUrl?.startsWith("https://") == true) {
+                                                triedHttpFallback = true
+                                                val httpUrl = "http://${gatewayInput.trim()}"
+                                                loginAttemptUrl = httpUrl
+                                                routerManager.logMessage("تجربة التحويل التلقائي إلى $httpUrl")
+                                                view?.loadUrl(httpUrl)
+                                            } else {
+                                                isConnecting = false
+                                                loginAttemptUrl = null
+                                                routerManager.setAuthState(
+                                                    RouterAuthState.Error("تعذر فتح صفحة الراوتر: $desc")
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                loadUrl(loginAttemptUrl!!)
+                            }
+                        },
+                        onRelease = { wv ->
+                            wv.stopLoading()
+                            wv.destroy()
+                            authWebView = null
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    // Explicit SSL Certificate Warning Dialog (Never silently bypassed)
+    pendingSslError?.let { sslPrompt ->
+        val errorDesc = when (sslPrompt.primaryError) {
+            SslError.SSL_UNTRUSTED -> "شهادة الراوتر ذاتية التوقيع (Self-Signed) وغير صادرة من جهة تصديق عامة."
+            SslError.SSL_IDMISMATCH -> "اسم المضيف لا يتطابق مع الشهادة الرقمية للراوتر."
+            SslError.SSL_EXPIRED -> "صلاحية شهادة أمان الراوتر منتهية."
+            else -> "تم اكتشاف تحذير في شهادة الأمان الخاصة بالبوابة المحلية."
+        }
+        AlertDialog(
+            onDismissRequest = {
+                sslPrompt.handler.cancel()
+                pendingSslError = null
+                isConnecting = false
+                loginAttemptUrl = null
+                routerManager.setAuthState(
+                    RouterAuthState.Error("تم إلغاء الاتصال لعدم قبول شهادة الأمان الخاصة بالراوتر.", canRetryWithHttp = true)
+                )
+            },
+            icon = { Icon(Icons.Default.Warning, contentDescription = null, tint = StatusWarning) },
+            title = { Text("تحذير شهادة أمان الراوتر", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "راوتر Huawei DN8245V-56 على العنوان ${sslPrompt.host} يستخدم شهادة HTTPS محلية:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = errorDesc,
+                            modifier = Modifier.padding(10.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Text(
+                        text = "إذا كنت متأكدًا من اتصالك براوترك المنزلي، يمكنك المتابعة الآن أو التحويل إلى HTTP.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        sslPrompt.handler.proceed()
+                        routerManager.logMessage("وافق المستخدم على متابعة شهادة الراوتر المحلية على ${sslPrompt.host}")
+                        pendingSslError = null
+                    }
+                ) {
+                    Text("متابعة إلى الراوتر")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        sslPrompt.handler.cancel()
+                        pendingSslError = null
+                        isConnecting = false
+                        loginAttemptUrl = null
+                        routerManager.setAuthState(
+                            RouterAuthState.Error("تم إلغاء الاتصال. يمكنك المحاولة عبر HTTP إذا لزم الأمر.", canRetryWithHttp = true)
+                        )
+                    }
+                ) {
+                    Text("إلغاء (آمن)")
+                }
+            }
+        )
+    }
+}

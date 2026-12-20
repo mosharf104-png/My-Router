@@ -1,6 +1,6 @@
 package com.example
 
-import org.json.JSONObject
+import com.example.router.RouterSecurityHelper
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -12,42 +12,64 @@ import org.robolectric.annotation.Config
 class RouterSecurityUnitTest {
 
     @Test
+    fun privateLanIpValidation_acceptsOnlyRfc1918Hosts() {
+        assertTrue(RouterSecurityHelper.isValidPrivateLanIp("192.168.1.1"))
+        assertTrue(RouterSecurityHelper.isValidPrivateLanIp("192.168.100.1"))
+        assertTrue(RouterSecurityHelper.isValidPrivateLanIp("10.0.0.1"))
+        assertTrue(RouterSecurityHelper.isValidPrivateLanIp("172.16.0.1"))
+
+        assertFalse(RouterSecurityHelper.isValidPrivateLanIp("8.8.8.8"))
+        assertFalse(RouterSecurityHelper.isValidPrivateLanIp("127.0.0.1"))
+        assertFalse(RouterSecurityHelper.isValidPrivateLanIp("192.168.1.0"))
+        assertFalse(RouterSecurityHelper.isValidPrivateLanIp("192.168.1.255"))
+        assertFalse(RouterSecurityHelper.isValidPrivateLanIp("http://192.168.1.1"))
+        assertFalse(RouterSecurityHelper.isValidPrivateLanIp("evil.com"))
+    }
+
+    @Test
+    fun trustedLocalHost_blocksExternalDomains() {
+        assertTrue(RouterSecurityHelper.isTrustedLocalHost("192.168.1.1", "192.168.1.1"))
+        assertTrue(RouterSecurityHelper.isTrustedLocalHost("192.168.0.1", "192.168.1.1"))
+        assertFalse(RouterSecurityHelper.isTrustedLocalHost("malicious-domain.com", "192.168.1.1"))
+        assertFalse(RouterSecurityHelper.isTrustedLocalHost(null, "192.168.1.1"))
+        assertFalse(RouterSecurityHelper.isTrustedLocalHost("", "192.168.1.1"))
+    }
+
+    @Test
     fun pingInputValidation_blocksMaliciousCommands() {
-        val validIp = "192.168.1.1"
-        val validHost = "google.com"
-        val maliciousCommand = "8.8.8.8; rm -rf /"
-        val maliciousInjection = "1.1.1.1 && cat /etc/passwd"
+        assertTrue(RouterSecurityHelper.isValidPingTarget("192.168.1.1"))
+        assertTrue(RouterSecurityHelper.isValidPingTarget("google.com"))
+        assertFalse(RouterSecurityHelper.isValidPingTarget("8.8.8.8; rm -rf /"))
+        assertFalse(RouterSecurityHelper.isValidPingTarget("1.1.1.1 && cat /etc/passwd"))
+        assertFalse(RouterSecurityHelper.isValidPingTarget("-c 10 8.8.8.8"))
+        assertFalse(RouterSecurityHelper.isValidPingTarget(""))
+    }
 
-        val regex = Regex("^[a-zA-Z0-9.-]+$")
-
-        assertTrue(validIp.matches(regex))
-        assertTrue(validHost.matches(regex))
-        assertFalse(maliciousCommand.matches(regex))
-        assertFalse(maliciousInjection.matches(regex))
+    @Test
+    fun macAddressValidation_acceptsStandardFormats() {
+        assertTrue(RouterSecurityHelper.isValidMacAddress("AA:BB:CC:DD:EE:FF"))
+        assertTrue(RouterSecurityHelper.isValidMacAddress("00-11-22-33-44-55"))
+        assertFalse(RouterSecurityHelper.isValidMacAddress("ZZ:BB:CC:DD:EE:FF"))
+        assertFalse(RouterSecurityHelper.isValidMacAddress("invalid-mac"))
     }
 
     @Test
     fun jsonQuoting_safelyEscapesMaliciousJavaScript() {
-        val dangerousInput = """admin'; alert('xss'); '"""
-        val safeQuoted = JSONObject.quote(dangerousInput)
+        val dangerousInput = "admin\"; alert('xss');\n//"
+        val safeQuoted = RouterSecurityHelper.quoteForJs(dangerousInput)
 
-        // Verifies that quotes and special characters are escaped
         assertTrue(safeQuoted.startsWith("\""))
         assertTrue(safeQuoted.endsWith("\""))
-        assertTrue(safeQuoted.contains("\\\"") || safeQuoted.contains("'"))
+        assertTrue(safeQuoted.contains("\\\""))
         assertFalse(safeQuoted.contains("\n"))
     }
 
     @Test
-    fun localGatewayVerification_identifiesPrivateIpRanges() {
-        fun isLocalGateway(host: String): Boolean {
-            return host == "192.168.1.1" || host == "192.168.0.1" || host.startsWith("192.168.") || host.startsWith("10.")
-        }
-
-        assertTrue(isLocalGateway("192.168.1.1"))
-        assertTrue(isLocalGateway("192.168.0.1"))
-        assertTrue(isLocalGateway("10.0.0.1"))
-        assertFalse(isLocalGateway("malicious-domain.com"))
-        assertFalse(isLocalGateway("8.8.8.8"))
+    fun snrHealthEvaluation_classifiesExpectedRanges() {
+        assertEquals("ممتاز", RouterSecurityHelper.evaluateSnrHealth("14.5 dB"))
+        assertEquals("جيد ومستقر", RouterSecurityHelper.evaluateSnrHealth("9.2 dB"))
+        assertEquals("مقبول", RouterSecurityHelper.evaluateSnrHealth("6.0"))
+        assertEquals("ضعيف (قد يقطع)", RouterSecurityHelper.evaluateSnrHealth("3.5 dB"))
+        assertEquals("بانتظار القراءة", RouterSecurityHelper.evaluateSnrHealth(null))
     }
 }

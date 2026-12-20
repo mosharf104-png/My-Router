@@ -1,0 +1,127 @@
+package com.example.router
+
+import android.webkit.SslErrorHandler
+
+/**
+ * Authentication lifecycle state for the real router session.
+ */
+sealed class RouterAuthState {
+    data object LoggedOut : RouterAuthState()
+    data class CheckingNetwork(val gatewayIp: String) : RouterAuthState()
+    data class LoadingLoginPage(val url: String) : RouterAuthState()
+    data class AwaitingSslConsent(val host: String, val errorCode: Int, val url: String) : RouterAuthState()
+    data class SubmittingCredentials(val gatewayIp: String) : RouterAuthState()
+    data class Authenticated(
+        val gatewayIp: String,
+        val baseUrl: String,
+        val username: String
+    ) : RouterAuthState()
+    data class Error(val message: String, val canRetryWithHttp: Boolean = false) : RouterAuthState()
+}
+
+/**
+ * Real device-side Wi-Fi and LAN network telemetry read from Android ConnectivityManager & LinkProperties.
+ */
+data class LocalNetworkSnapshot(
+    val isWifiConnected: Boolean = false,
+    val isCellularOnly: Boolean = false,
+    val hasActiveNetwork: Boolean = false,
+    val gatewayIp: String = "192.168.1.1",
+    val localIp: String? = null,
+    val subnetMask: String? = null,
+    val dnsServers: List<String> = emptyList(),
+    val wifiLinkSpeedMbps: Int? = null,
+    val wifiFrequencyMhz: Int? = null,
+    val lastCheckedTime: String = ""
+)
+
+/**
+ * Real reachability probe results for the router gateway.
+ */
+data class GatewayProbeResult(
+    val gatewayIp: String,
+    val httpsReachable: Boolean = false,
+    val httpReachable: Boolean = false,
+    val preferredUrl: String? = null,
+    val httpsLatencyMs: Long? = null,
+    val httpLatencyMs: Long? = null,
+    val errorMessage: String? = null
+)
+
+/**
+ * Real router status extracted strictly from the authenticated Huawei DN8245V-56 session.
+ * Null/blank fields mean the router firmware did not expose that metric in the current page.
+ */
+data class LiveRouterInfo(
+    val isDataLoaded: Boolean = false,
+    val routerModel: String? = null,
+    val hardwareVersion: String? = null,
+    val softwareVersion: String? = null,
+    val serialNumber: String? = null,
+    val uptime: String? = null,
+    val wanIp: String? = null,
+    val wanStatus: String? = null,
+    val dslStatus: String? = null,
+    val downstreamRateKbps: String? = null,
+    val upstreamRateKbps: String? = null,
+    val maxDownstreamKbps: String? = null,
+    val maxUpstreamKbps: String? = null,
+    val snrDownDb: String? = null,
+    val snrUpDb: String? = null,
+    val attenuationDownDb: String? = null,
+    val attenuationUpDb: String? = null,
+    val lineHealthLabel: String = "بانتظار القراءة",
+    val lastUpdatedAt: String? = null,
+    val extractionNote: String? = null
+)
+
+/**
+ * A real connected device extracted from the router's LAN/DHCP/WLAN host table.
+ */
+data class ConnectedDevice(
+    val id: String,
+    val name: String,
+    val ipAddress: String,
+    val macAddress: String,
+    val connectionType: String, // "2.4GHz", "5GHz", "LAN", "Wi-Fi", or "غير محدد"
+    val isActive: Boolean = true
+)
+
+/**
+ * Real Wi-Fi band snapshot read from the authenticated router interface.
+ */
+data class LiveWifiBand(
+    val bandLabel: String,
+    val ssid: String? = null,
+    val enabled: Boolean? = null,
+    val hidden: Boolean? = null,
+    val channel: String? = null,
+    val securityMode: String? = null
+)
+
+/**
+ * Target sections inside the real Huawei DN8245V-56 web interface so buttons open the exact real page.
+ */
+enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val candidatePaths: List<String>) {
+    HOME("لوحة الراوتر الرئيسية", listOf("status", "overview", "home", "index"), listOf("/html/amp/wlaninfo/wlaninfo.asp", "/index.asp", "/")),
+    DEVICE_INFO("معلومات الجهاز والخط", listOf("device", "dsl", "wan", "line"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/bbsp/waninfo/waninfo.asp")),
+    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("userdev", "dhcp", "lan", "host", "device"), listOf("/html/bbsp/userdevinfo/userdevinfo.asp", "/html/bbsp/userdevinfo/userdevinfosmart.asp")),
+    WIFI_24("إعدادات واي فاي 2.4GHz", listOf("wlan", "2.4", "wifi", "basic"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp")),
+    WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan", "wifi"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp")),
+    GUEST_WIFI("شبكة الضيوف", listOf("guest", "ssid"), listOf("/html/amp/wlanbasic/WlanGuest.asp", "/html/amp/wlanbasic/WlanBasic.asp")),
+    WPS("إعدادات WPS", listOf("wps"), listOf("/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlanadv/WlanAdvance.asp")),
+    MAC_FILTER("فلترة عناوين MAC", listOf("mac", "filter"), listOf("/html/bbsp/macfilter/macfilter.asp", "/html/bbsp/wlanmacfilter/wlanmacfilter.asp")),
+    PARENTAL_CONTROL("الرقابة الأبوية", listOf("parental", "time"), listOf("/html/bbsp/parentalctrl/parentalctrlstatus.asp")),
+    ADMIN_PASSWORD("كلمة مرور المشرف", listOf("account", "password", "admin"), listOf("/html/ssmp/accoutcfg/accountadmin.asp", "/html/ssmp/accoutcfg/account.asp")),
+    DNS_LAN_DHCP("إعدادات LAN و DHCP و DNS", listOf("dhcp", "lan", "dns"), listOf("/html/bbsp/dhcpservercfg/dhcp2.asp", "/html/bbsp/lanaddress/lanaddress.asp")),
+    PORT_FORWARDING("تحويل المنافذ و DMZ", listOf("port", "mapping", "dmz", "upnp"), listOf("/html/bbsp/portmapping/portmapping.asp", "/html/bbsp/dmz/dmz.asp")),
+    REBOOT("إعادة تشغيل الراوتر", listOf("reboot", "reset", "restart"), listOf("/html/ssmp/reset/reset.asp")),
+    BACKUP_RESTORE("النسخ الاحتياطي والاستعادة", listOf("cfgfile", "backup", "restore"), listOf("/html/ssmp/cfgfile/cfgfile.asp"))
+}
+
+data class SslErrorPrompt(
+    val primaryError: Int,
+    val url: String,
+    val host: String,
+    val handler: SslErrorHandler
+)

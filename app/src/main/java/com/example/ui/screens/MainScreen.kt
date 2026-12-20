@@ -2,113 +2,202 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.router.RouterManager
+import com.example.router.RouterPageTarget
+import com.example.ui.theme.WEPurple
 
-sealed class RouterTab(val route: String, val title: String, val icon: ImageVector) {
-    object Dashboard : RouterTab("dashboard", "الرئيسية", Icons.Default.Dashboard)
-    object Devices : RouterTab("devices", "الأجهزة", Icons.Default.Devices)
-    object Wifi : RouterTab("wifi", "الواي فاي", Icons.Default.Wifi)
-    object Security : RouterTab("security", "الأمان", Icons.Default.Security)
-    object Advanced : RouterTab("advanced", "متقدم", Icons.Default.Tune)
+private enum class MainTab(
+    val label: String,
+    val icon: ImageVector,
+    val tag: String
+) {
+    DASHBOARD("الرئيسية", Icons.Default.Dashboard, "tab_dashboard"),
+    DEVICES("الأجهزة", Icons.Default.Devices, "tab_devices"),
+    WIFI("الواي فاي", Icons.Default.Wifi, "tab_wifi"),
+    SECURITY("الأمان", Icons.Default.Security, "tab_security"),
+    ADVANCED("متقدم", Icons.Default.Tune, "tab_advanced")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(routerManager: RouterManager) {
-    var selectedTab by remember { mutableStateOf<RouterTab>(RouterTab.Dashboard) }
-    var showWebView by remember { mutableStateOf(false) }
-    var showDebugTrace by remember { mutableStateOf(false) }
-
-    val tabs = listOf(
-        RouterTab.Dashboard,
-        RouterTab.Devices,
-        RouterTab.Wifi,
-        RouterTab.Security,
-        RouterTab.Advanced
-    )
-
-    val primaryPurple = Color(0xFF5C2D91)
+fun MainScreen(
+    routerManager: RouterManager,
+    onOpenRouterPage: (RouterPageTarget) -> Unit,
+    onShowDebug: () -> Unit,
+    onLogout: (Boolean) -> Unit
+) {
+    var selectedTab by remember { mutableStateOf(MainTab.DASHBOARD) }
+    var showLogoutDialog by remember { mutableStateOf(false) }
+    var clearCredsOnLogout by remember { mutableStateOf(false) }
 
     Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.systemBars,
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Icon(Icons.Default.Router, contentDescription = null, tint = primaryPurple)
-                        Spacer(modifier = Modifier.width(8.dp))
+                    Column {
                         Text(
-                            text = "راوتر وي (DN8245V-56)",
-                            fontWeight = FontWeight.Bold,
-                            color = primaryPurple
+                            text = "راوتر وي",
+                            fontWeight = FontWeight.ExtraBold,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = selectedTab.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.85f)
                         )
                     }
                 },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = WEPurple,
+                    titleContentColor = Color.White,
+                    actionIconContentColor = Color.White
+                ),
                 actions = {
-                    IconButton(onClick = { showWebView = true }) {
-                        Icon(Icons.Default.Public, contentDescription = "فتح صفحة الراوتر", tint = primaryPurple)
+                    IconButton(
+                        onClick = { onOpenRouterPage(RouterPageTarget.HOME) },
+                        modifier = Modifier.testTag("topbar_open_console_button")
+                    ) {
+                        Icon(
+                            Icons.Default.OpenInBrowser,
+                            contentDescription = "فتح لوحة الراوتر المباشرة"
+                        )
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
+                    IconButton(
+                        onClick = {
+                            clearCredsOnLogout = false
+                            showLogoutDialog = true
+                        },
+                        modifier = Modifier.testTag("topbar_logout_button")
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = "تسجيل الخروج"
+                        )
+                    }
+                }
             )
         },
         bottomBar = {
             NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant
+                windowInsets = WindowInsets.navigationBars,
+                containerColor = MaterialTheme.colorScheme.surface
             ) {
-                tabs.forEach { tab ->
+                MainTab.entries.forEach { tab ->
                     NavigationBarItem(
-                        icon = { Icon(tab.icon, contentDescription = tab.title) },
-                        label = { Text(tab.title, fontWeight = FontWeight.SemiBold) },
                         selected = selectedTab == tab,
                         onClick = { selectedTab = tab },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = primaryPurple,
-                            selectedTextColor = primaryPurple,
-                            indicatorColor = primaryPurple.copy(alpha = 0.2f)
-                        )
+                        icon = {
+                            Icon(tab.icon, contentDescription = tab.label)
+                        },
+                        label = {
+                            Text(
+                                text = tab.label,
+                                fontWeight = if (selectedTab == tab) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1
+                            )
+                        },
+                        modifier = Modifier.testTag(tab.tag)
                     )
                 }
             }
         }
-    ) { paddingValues ->
+    ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(paddingValues)
+                .padding(innerPadding)
         ) {
             when (selectedTab) {
-                is RouterTab.Dashboard -> DashboardTab(
+                MainTab.DASHBOARD -> DashboardTab(
                     routerManager = routerManager,
-                    onOpenWebView = { showWebView = true },
-                    onShowDebug = { showDebugTrace = true }
+                    onOpenRouterPage = onOpenRouterPage,
+                    onShowDebug = onShowDebug
                 )
-                is RouterTab.Devices -> DevicesTab(routerManager = routerManager)
-                is RouterTab.Wifi -> WifiTab(routerManager = routerManager)
-                is RouterTab.Security -> SecurityTab(routerManager = routerManager)
-                is RouterTab.Advanced -> AdvancedTab(routerManager = routerManager)
+                MainTab.DEVICES -> DevicesTab(
+                    routerManager = routerManager,
+                    onOpenRouterPage = onOpenRouterPage
+                )
+                MainTab.WIFI -> WifiTab(
+                    routerManager = routerManager,
+                    onOpenRouterPage = onOpenRouterPage
+                )
+                MainTab.SECURITY -> SecurityTab(
+                    routerManager = routerManager,
+                    onOpenRouterPage = onOpenRouterPage,
+                    onLogout = { shouldClear ->
+                        clearCredsOnLogout = shouldClear
+                        showLogoutDialog = true
+                    }
+                )
+                MainTab.ADVANCED -> AdvancedTab(
+                    routerManager = routerManager,
+                    onOpenRouterPage = onOpenRouterPage
+                )
             }
         }
     }
 
-    if (showWebView) {
-        RouterWebViewDialog(
-            routerManager = routerManager,
-            onDismiss = { showWebView = false }
-        )
-    }
-
-    if (showDebugTrace) {
-        DebugTraceModal(
-            routerManager = routerManager,
-            onDismiss = { showDebugTrace = false }
+    if (showLogoutDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogoutDialog = false },
+            icon = {
+                Icon(
+                    Icons.AutoMirrored.Filled.Logout,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("تسجيل الخروج", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("سيتم إنهاء جلسة الراوتر ومسح ملفات الارتباط (Cookies) من التطبيق.")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Checkbox(
+                            checked = clearCredsOnLogout,
+                            onCheckedChange = { clearCredsOnLogout = it },
+                            modifier = Modifier.testTag("logout_clear_creds_checkbox")
+                        )
+                        Text(
+                            text = "مسح بيانات الدخول المحفوظة أيضًا",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLogoutDialog = false
+                        onLogout(clearCredsOnLogout)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("confirm_logout_button")
+                ) {
+                    Text("خروج")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutDialog = false }) {
+                    Text("إلغاء")
+                }
+            }
         )
     }
 }

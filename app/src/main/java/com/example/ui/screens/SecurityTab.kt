@@ -6,199 +6,188 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ChildCare
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.router.RouterManager
+import com.example.router.RouterPageTarget
 
 @Composable
-fun SecurityTab(routerManager: RouterManager) {
+fun SecurityTab(
+    routerManager: RouterManager,
+    onOpenRouterPage: (RouterPageTarget) -> Unit,
+    onLogout: (Boolean) -> Unit
+) {
     val context = LocalContext.current
-    val primaryPurple = Color(0xFF5C2D91)
-
-    var filteringMode by remember { mutableStateOf("قائمة الحظر (Blacklist)") }
-    var newMacInput by remember { mutableStateOf("") }
-    var macList by remember { mutableStateOf(listOf("AA:BB:CC:DD:EE:55", "11:22:33:44:55:66")) }
-
-    var parentalControlEnabled by remember { mutableStateOf(false) }
-    var bedtimeHour by remember { mutableStateOf("23:00") }
-
-    var adminOldPass by remember { mutableStateOf("") }
-    var adminNewPass by remember { mutableStateOf("") }
+    var showClearCredsDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
             text = "الأمان والرقابة الأبوية",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
-            color = primaryPurple
+            color = MaterialTheme.colorScheme.primary
         )
 
-        // MAC Filtering Card
+        SecurityActionCard(
+            title = "فلترة عناوين MAC (الحظر والسماح)",
+            description = "افتح إعدادات MAC Filter الرسمية في الراوتر لإضافة أو إزالة أجهزة حقيقية من القائمة البيضاء أو السوداء.",
+            icon = Icons.Default.Security,
+            buttonText = "إدارة فلترة MAC في الراوتر",
+            onClick = { onOpenRouterPage(RouterPageTarget.MAC_FILTER) }
+        )
+
+        SecurityActionCard(
+            title = "الرقابة الأبوية وجدولة الإنترنت",
+            description = "حدد أوقات فصل الإنترنت عن أجهزة معينة مباشرة عبر إعدادات الراوتر الرسمية.",
+            icon = Icons.Default.ChildCare,
+            buttonText = "فتح الرقابة الأبوية",
+            onClick = { onOpenRouterPage(RouterPageTarget.PARENTAL_CONTROL) }
+        )
+
+        SecurityActionCard(
+            title = "تغيير كلمة مرور مشرف الراوتر",
+            description = "قم بتغيير كلمة مرور حساب admin داخل صفحة الراوتر لحماية إعدادات شبكتك.",
+            icon = Icons.Default.Lock,
+            buttonText = "فتح صفحة الحساب وكلمة المرور",
+            onClick = { onOpenRouterPage(RouterPageTarget.ADMIN_PASSWORD) }
+        )
+
+        // Real Local App Credential & Session Management Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Security, contentDescription = null, tint = primaryPurple)
-                    Text(text = "فلترة عناوين MAC للأجهزة", fontWeight = FontWeight.Bold)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = "حماية الجلسة وبيانات الدخول المحفوظة",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-
                 Text(
-                    text = "وضع التشغيل الحالي: $filteringMode",
+                    text = "تُحفظ بيانات الدخول محليًا بتشفير Android Keystore (AES-256) فقط عند اختيارك لحفظها.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-
-                OutlinedTextField(
-                    value = newMacInput,
-                    onValueChange = { newMacInput = it },
-                    label = { Text("أدخل عنوان MAC (مثال: AA:BB:CC:DD:EE:FF)") },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                Button(
-                    onClick = {
-                        if (newMacInput.isNotBlank()) {
-                            macList = macList + newMacInput
-                            routerManager.logMessage("تمت إضافة عنوان MAC إلى الفلتر: $newMacInput")
-                            newMacInput = ""
-                            Toast.makeText(context, "تمت الإضافة بنجاح", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = primaryPurple),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("إضافة إلى قائمة الحظر")
-                }
-
-                if (macList.isNotEmpty()) {
-                    Text("الأجهزة المحظورة حالياً:", fontWeight = FontWeight.SemiBold)
-                    macList.forEach { mac ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(mac, style = MaterialTheme.typography.bodyMedium)
-                            TextButton(onClick = {
-                                macList = macList.filter { it != mac }
-                                routerManager.logMessage("تمت إزالة MAC من الفلتر: $mac")
-                            }) {
-                                Text("إزالة", color = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Parental Control Card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Default.ChildCare, contentDescription = null, tint = primaryPurple)
-                        Text(text = "الرقابة الأبوية وجدول النوم", fontWeight = FontWeight.Bold)
+                    OutlinedButton(
+                        onClick = { showClearCredsDialog = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("security_clear_creds_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("مسح المحفوظ")
                     }
-                    Switch(checked = parentalControlEnabled, onCheckedChange = { parentalControlEnabled = it })
-                }
-                if (parentalControlEnabled) {
-                    Text(
-                        text = "إيقاف الإنترنت تلقائياً عن الأجهزة المحددة ابتداءً من الساعة $bedtimeHour",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Button(
+                        onClick = { onLogout(false) },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("security_logout_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("تسجيل الخروج")
+                    }
                 }
             }
         }
+    }
 
-        // Change Admin Password Card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Lock, contentDescription = null, tint = primaryPurple)
-                    Text(text = "تغيير كلمة مرور صفحة إدارة الراوتر", fontWeight = FontWeight.Bold)
-                }
-
-                OutlinedTextField(
-                    value = adminOldPass,
-                    onValueChange = { adminOldPass = it },
-                    label = { Text("كلمة المرور الحالية") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                OutlinedTextField(
-                    value = adminNewPass,
-                    onValueChange = { adminNewPass = it },
-                    label = { Text("كلمة المرور الجديدة") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-
+    if (showClearCredsDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearCredsDialog = false },
+            title = { Text("مسح بيانات الدخول المشفرة") },
+            text = { Text("هل تريد حذف اسم المستخدم وكلمة المرور المحفوظين داخل هذا الهاتف نهائيًا؟") },
+            confirmButton = {
                 Button(
                     onClick = {
-                        if (adminNewPass.length >= 6) {
-                            routerManager.logMessage("تم تغيير كلمة مرور مدير الراوتر بنجاح")
-                            Toast.makeText(context, "تم تغيير كلمة المرور بنجاح", Toast.LENGTH_SHORT).show()
-                            adminOldPass = ""
-                            adminNewPass = ""
-                        } else {
-                            Toast.makeText(context, "كلمة المرور يجب أن تكون 6 أحرف على الأقل", Toast.LENGTH_SHORT).show()
-                        }
+                        routerManager.clearSavedCredentials()
+                        showClearCredsDialog = false
+                        Toast.makeText(context, "تم مسح البيانات المشفرة بنجاح", Toast.LENGTH_SHORT).show()
                     },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = primaryPurple),
-                    shape = RoundedCornerShape(8.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 ) {
-                    Text("تحديث كلمة مرور الراوتر")
+                    Text("مسح")
                 }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearCredsDialog = false }) { Text("إلغاء") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SecurityActionCard(
+    title: String,
+    description: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    buttonText: String,
+    onClick: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(text = title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            }
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(
+                onClick = onClick,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(buttonText, fontWeight = FontWeight.Bold)
             }
         }
     }
