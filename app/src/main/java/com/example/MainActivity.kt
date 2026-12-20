@@ -160,7 +160,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     // Trigger in-app background data pull after manual console auth
-                                    coroutineScope.launch { sessionEngine.syncAllData() }
+                                    sessionEngine.launchSyncAll()
                                 },
                                 onDismiss = { activeConsoleRequest = null }
                             )

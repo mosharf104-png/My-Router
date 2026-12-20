@@ -159,6 +159,14 @@ fun DashboardTab(
                         color = if (actionStatus.isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f)
                     )
+                    if (actionStatus.isBusy) {
+                        TextButton(
+                            onClick = { sessionEngine.cancelCurrentOperation() },
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("dashboard_cancel_sync_button")
+                        ) {
+                            Text("إيقاف", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }
@@ -171,7 +179,7 @@ fun DashboardTab(
             Button(
                 onClick = {
                     if (!actionStatus.isBusy) {
-                        coroutineScope.launch { sessionEngine.syncAllData() }
+                        sessionEngine.launchSyncAll()
                     }
                 },
                 enabled = !actionStatus.isBusy,
@@ -261,11 +269,20 @@ fun DashboardTab(
                 ).any { !it.isNullOrBlank() }
 
                 if (!hasAnyLiveField) {
-                    Text(
-                        text = "اضغط «تحديث كل البيانات» بالأعلى ليسحب التطبيق معلومات الراوتر وخط VDSL2 مباشرة في الخلفية.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "اضغط «تحديث كل البيانات» بالأعلى ليسحب التطبيق معلومات الراوتر وخط VDSL2 مباشرة في الخلفية.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        info.extractionNote?.takeIf { it.isNotBlank() }?.let { note ->
+                            Text(
+                                text = "آخر فحص: $note",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                 } else {
                     InfoRow("الطراز", info.routerModel ?: "Huawei DN8245V-56", Icons.Default.Router)
                     info.serialNumber?.let { InfoRow("الرقم التسلسلي (SN)", it, Icons.Default.QrCode) }

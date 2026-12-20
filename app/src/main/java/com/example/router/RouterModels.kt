@@ -136,10 +136,10 @@ sealed class RouterCommandResult {
  */
 enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val candidatePaths: List<String>) {
     HOME("لوحة الراوتر الرئيسية", listOf("status", "overview", "home", "index"), listOf("/index.asp", "/html/amp/wlaninfo/wlaninfo.asp", "/")),
-    DEVICE_INFO("معلومات الجهاز والخط", listOf("device info", "device", "dsl", "wan info", "line"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/bbsp/waninfo/waninfo.asp", "/html/amp/dslinfo/dslinfo.asp")),
-    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("user device", "dhcp", "lan device", "connected", "userdev"), listOf("/html/bbsp/userdevinfo/userdevinfo.asp", "/html/bbsp/userdevinfo/userdevinfosmart.asp")),
-    WIFI_24("إعدادات واي فاي 2.4GHz", listOf("2.4g", "wlan basic", "wifi", "wlan"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp")),
-    WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan5", "wlan basic", "wifi"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp")),
+    DEVICE_INFO("معلومات الجهاز والخط", listOf("device info", "devinfo", "device", "dsl", "wan info", "line", "status"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/ssmp/devinfo/devinfo.asp", "/html/bbsp/waninfo/waninfo.asp", "/html/amp/dslinfo/dslinfo.asp", "/html/amp/ethinfo/ethinfo.asp")),
+    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("user device", "dhcp", "lan device", "connected", "userdev", "lanuser"), listOf("/html/bbsp/userdevinfo/userdevinfo.asp", "/html/bbsp/userdevinfo/userdevinfosmart.asp", "/html/bbsp/common/GetLanUserDevInfo.asp")),
+    WIFI_24("إعدادات واي فاي 2.4GHz", listOf("2.4g", "wlan basic", "wlaninfo", "wifi", "wlan"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
+    WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan5", "wlan basic", "wlaninfo", "wifi"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
     GUEST_WIFI("شبكة الضيوف", listOf("guest", "ssid2"), listOf("/html/amp/wlanbasic/WlanGuest.asp", "/html/amp/wlanbasic/WlanBasic.asp")),
     WPS("إعدادات WPS", listOf("wps"), listOf("/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlanadv/WlanAdvance.asp")),
     MAC_FILTER("فلترة عناوين MAC", listOf("mac filter", "wlan mac", "mac"), listOf("/html/bbsp/wlanmacfilter/wlanmacfilter.asp", "/html/bbsp/macfilter/macfilter.asp")),

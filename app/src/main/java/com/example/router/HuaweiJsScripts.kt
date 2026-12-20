@@ -307,8 +307,190 @@ object HuaweiJsScripts {
     }
 
     /**
+     * Discovers real authenticated .asp route URLs exposed by the specific Huawei DN8245V-56
+     * firmware's live menu globals and anchor/frame elements.
+     */
+    val DISCOVER_MENU_ROUTES_JS: String = """
+        (function() {
+            try {
+                $SHARED_DOM_HELPERS
+                var docs = [], wins = [];
+                __gatherDocs(window, docs, 0);
+                __gatherWins(window, wins, 0);
+                var found = {};
+                function addRoute(raw, label) {
+                    if (!raw || typeof raw !== 'string') return;
+                    var clean = raw.replace(/^\.\//, '/').trim();
+                    if (clean.indexOf('http://') === 0 || clean.indexOf('https://') === 0) {
+                        try {
+                            var u = new URL(clean);
+                            if (u.host !== window.location.host) return;
+                            clean = u.pathname + u.search;
+                        } catch (_) { return; }
+                    }
+                    if (clean.charAt(0) !== '/') {
+                        if (clean.indexOf('html/') === 0 || clean.indexOf('CustomApp/') === 0) {
+                            clean = '/' + clean;
+                        } else {
+                            return;
+                        }
+                    }
+                    var low = clean.toLowerCase();
+                    if (low.indexOf('.asp') < 0 && low.indexOf('.cgi') < 0 && low.indexOf('.html') < 0) return;
+                    if (low.indexOf('logout') >= 0 || low.indexOf('login') >= 0) return;
+                    if (!found[clean]) found[clean] = (label || '').substring(0, 48);
+                }
+                function walkObj(obj, depth) {
+                    if (!obj || depth > 4) return;
+                    if (Array.isArray(obj)) {
+                        for (var i = 0; i < Math.min(obj.length, 150); i++) {
+                            walkObj(obj[i], depth + 1);
+                        }
+                    } else if (typeof obj === 'object') {
+                        var u = obj.url || obj.URL || obj.href || obj.page || obj.path;
+                        var nm = obj.name || obj.Name || obj.title || obj.id || '';
+                        if (typeof u === 'string') addRoute(u, String(nm));
+                        var subs = obj.subMenus || obj.submenus || obj.children || obj.SubMenus || obj.items;
+                        if (subs) walkObj(subs, depth + 1);
+                    }
+                }
+                for (var wi = 0; wi < wins.length; wi++) {
+                    var w = wins[wi];
+                    var globals = ['MenuArray', 'g_MenuArray', 'MenuJsonData', 'menuJsonData', 'TopMenuArray', 'menuList', 'AllMenus', 'SysMenu'];
+                    for (var gi = 0; gi < globals.length; gi++) {
+                        try { if (w[globals[gi]]) walkObj(w[globals[gi]], 0); } catch (_) {}
+                    }
+                }
+                for (var di = 0; di < docs.length; di++) {
+                    var d = docs[di];
+                    var els = d.querySelectorAll('a[href], iframe[src], frame[src]');
+                    for (var ei = 0; ei < els.length; ei++) {
+                        var attr = els[ei].getAttribute('href') || els[ei].getAttribute('src') || '';
+                        addRoute(attr, (els[ei].innerText || els[ei].id || '').replace(/\s+/g, ' ').trim());
+                    }
+                    var scripts = d.querySelectorAll('script');
+                    var pathRx = /["'](\/?(?:html|CustomApp)\/[A-Za-z0-9_\/\-\.?=&]+?\.asp(?:\?[A-Za-z0-9_=&-]+)?)["']/gi;
+                    for (var si = 0; si < scripts.length; si++) {
+                        var code = scripts[si].textContent || '';
+                        if (code.length < 15 || code.length > 150000) continue;
+                        var m;
+                        var guard = 0;
+                        while ((m = pathRx.exec(code)) !== null && guard < 120) {
+                            addRoute(m[1], '');
+                            guard++;
+                        }
+                    }
+                }
+                var list = [];
+                for (var k in found) {
+                    if (Object.prototype.hasOwnProperty.call(found, k)) {
+                        list.push({ path: k, label: found[k] });
+                    }
+                }
+                return JSON.stringify({ routes: list.slice(0, 120), baseUrl: window.location.href || '' });
+            } catch (e) {
+                return JSON.stringify({ routes: [], error: String(e) });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Initiates same-origin authenticated XHR probes against Huawei's internal data endpoints
+     * (e.g. GetLanUserDevInfo.asp) and stores the parsed result on window.__weLanFetchResult.
+     */
+    val START_AJAX_DEVICE_FETCH_JS: String = """
+        (function() {
+            window.__weLanFetchDone = false;
+            window.__weLanFetchResult = null;
+            var endpoints = [
+                '/html/bbsp/common/GetLanUserDevInfo.asp',
+                '/html/bbsp/userdevinfo/getuserdevinfo.asp',
+                '/html/bbsp/common/lanuserinfo.asp',
+                '/html/amp/wlaninfo/getlanuserdevinfo.asp'
+            ];
+            var idx = 0;
+            var macRx = /([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})/g;
+            var ipRx = /\b(?:192\.168|10\.|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/;
+            function isBadMac(m) {
+                var u = (m || '').toUpperCase().replace(/-/g, ':');
+                return !u || u === '00:00:00:00:00:00' || u === 'FF:FF:FF:FF:FF:FF';
+            }
+            function tryNext() {
+                if (idx >= endpoints.length) {
+                    window.__weLanFetchDone = true;
+                    window.__weLanFetchResult = JSON.stringify({ devices: [], source: 'none' });
+                    return;
+                }
+                var ep = endpoints[idx++];
+                try {
+                    var xhr = new XMLHttpRequest();
+                    xhr.open('GET', ep + '?_=' + Date.now(), true);
+                    xhr.timeout = 3500;
+                    xhr.onreadystatechange = function() {
+                        if (xhr.readyState !== 4) return;
+                        if (xhr.status === 200 && xhr.responseText && xhr.responseText.length > 30) {
+                            var txt = xhr.responseText;
+                            var devs = [];
+                            var seen = {};
+                            // Parse Huawei "new USERDevice(...)" or "new UserDevinfo(...)" records
+                            var ctorRx = /new\s+(?:USERDevice|UserDevinfo|UserDevInfo|LanHost)\s*\(([\s\S]*?)\)/gi;
+                            var m;
+                            while ((m = ctorRx.exec(txt)) !== null) {
+                                var body = m[1];
+                                var parts = body.match(/"([^"]*)"|'([^']*)'/g) || [];
+                                var vals = [];
+                                for (var p = 0; p < parts.length; p++) {
+                                    vals.push(parts[p].slice(1, -1));
+                                }
+                                var dIp = '', dMac = '', dName = '', dPort = '';
+                                for (var vi = 0; vi < vals.length; vi++) {
+                                    var v = vals[vi].trim();
+                                    if (!dIp && ipRx.test(v)) dIp = v;
+                                    else if (!dMac && /^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/.test(v) && !isBadMac(v)) dMac = v.toUpperCase();
+                                    else if (!dPort && /ssid|wlan|lan|eth|wifi|5g|2\.4/i.test(v)) dPort = v;
+                                    else if (!dName && v.length >= 2 && v.length <= 42 && !/^(online|offline|active|inactive|dhcp|static|\d+|br\d+|InternetGateway)/i.test(v) && v.indexOf('.') < 0 && v.indexOf(':') < 0) dName = v;
+                                }
+                                if (dMac && dIp && !seen[dMac]) {
+                                    seen[dMac] = true;
+                                    var pLow = dPort.toLowerCase();
+                                    var dtype = 'غير محدد';
+                                    if (pLow.indexOf('5') >= 0 || pLow.indexOf('ssid5') >= 0 || pLow.indexOf('wlan5') >= 0) dtype = '5GHz';
+                                    else if (pLow.indexOf('2.4') >= 0 || pLow.indexOf('ssid1') >= 0 || pLow.indexOf('wlan1') >= 0) dtype = '2.4GHz';
+                                    else if (pLow.indexOf('wlan') >= 0 || pLow.indexOf('ssid') >= 0 || pLow.indexOf('wifi') >= 0) dtype = 'Wi-Fi';
+                                    else if (pLow.indexOf('lan') >= 0 || pLow.indexOf('eth') >= 0) dtype = 'LAN';
+                                    devs.push({ name: dName || ('جهاز ' + dIp), ip: dIp, mac: dMac, type: dtype });
+                                }
+                            }
+                            if (devs.length > 0) {
+                                window.__weLanFetchDone = true;
+                                window.__weLanFetchResult = JSON.stringify({ devices: devs, source: ep });
+                                return;
+                            }
+                        }
+                        tryNext();
+                    };
+                    xhr.onerror = function() { tryNext(); };
+                    xhr.ontimeout = function() { tryNext(); };
+                    xhr.send();
+                } catch (_) {
+                    tryNext();
+                }
+            }
+            tryNext();
+            return 'started';
+        })();
+    """.trimIndent()
+
+    val READ_AJAX_DEVICE_FETCH_JS: String = """
+        (function() {
+            if (!window.__weLanFetchDone) return JSON.stringify({ pending: true });
+            return window.__weLanFetchResult || JSON.stringify({ pending: false, devices: [] });
+        })();
+    """.trimIndent()
+
+    /**
      * Collects real data from the current Huawei page and all accessible same-origin iframes:
-     * Device Info, DSL stats, Connected Devices, Wi-Fi SSIDs/flags/channels/security, and MAC Filter list.
+     * HTML tables, DIV label/value pairs, Huawei JS globals, and inline <script> constructors.
      */
     val EXTRACT_LIVE_DATA_JS: String = """
         (function() {
@@ -317,25 +499,64 @@ object HuaweiJsScripts {
                 var docs = [], wins = [];
                 __gatherDocs(window, docs, 0);
                 __gatherWins(window, wins, 0);
+                var pairs = [];
                 var tables = [];
                 var inputs = [];
                 var checkboxes = [];
                 var selects = [];
+                var allScripts = '';
                 var urlLow = (window.location.href || '').toLowerCase();
+
+                function pushPair(k, v) {
+                    var kk = (k || '').replace(/\s+/g, ' ').replace(/[:：]\s*$/, '').trim();
+                    var vv = (v || '').replace(/\s+/g, ' ').replace(/^[:：]\s*/, '').trim();
+                    if (kk && vv && vv !== '-' && vv !== '--' && vv !== 'N/A' && kk.length <= 80 && vv.length <= 160) {
+                        pairs.push([kk, vv]);
+                    }
+                }
 
                 for (var i = 0; i < docs.length; i++) {
                     var doc = docs[i];
+                    if (doc.location && doc.location.href) {
+                        var dl = doc.location.href.toLowerCase();
+                        if (dl.indexOf('wlan') >= 0 || dl.indexOf('dsl') >= 0 || dl.indexOf('wan') >= 0 || dl.indexOf('macfilter') >= 0) {
+                            urlLow += ' ' + dl;
+                        }
+                    }
+
+                    // 1. HTML table rows
                     var tRows = doc.querySelectorAll('tr');
                     for (var r = 0; r < tRows.length; r++) {
                         var cells = tRows[r].querySelectorAll('th, td');
                         var rowArr = [];
                         for (var c = 0; c < cells.length; c++) {
-                            var txt = (cells[c].innerText || '').replace(/\s+/g, ' ').trim();
+                            var txt = (cells[c].innerText || cells[c].textContent || '').replace(/\s+/g, ' ').trim();
                             if (txt) rowArr.push(txt);
                         }
-                        if (rowArr.length >= 2) tables.push(rowArr);
+                        if (rowArr.length >= 2) {
+                            tables.push(rowArr);
+                            pushPair(rowArr[0], rowArr[1]);
+                            if (rowArr.length >= 4 && rowArr[0].length < 40 && rowArr[2].length < 40) {
+                                pushPair(rowArr[2], rowArr[3]);
+                            }
+                        } else if (rowArr.length === 1 && rowArr[0].indexOf(':') > 0) {
+                            var ci = rowArr[0].indexOf(':');
+                            pushPair(rowArr[0].substring(0, ci), rowArr[0].substring(ci + 1));
+                        }
                     }
-                    var ins = doc.querySelectorAll('input[type="text"], input[id*="ssid" i], input[name*="ssid" i]');
+
+                    // 2. Huawei V5 DIV-based title/value rows
+                    var divTitles = doc.querySelectorAll('.table_title, .align_left, label, span[class*="title" i]');
+                    for (var dt = 0; dt < divTitles.length; dt++) {
+                        var el = divTitles[dt];
+                        var sib = el.nextElementSibling;
+                        if (sib && (el.children.length === 0) && (sib.children.length <= 1)) {
+                            pushPair(el.textContent || '', sib.textContent || '');
+                        }
+                    }
+
+                    // 3. Form inputs, checkboxes, selects
+                    var ins = doc.querySelectorAll('input[type="text"], input[id*="ssid" i], input[name*="ssid" i], input[id*="Ssid" i]');
                     for (var k = 0; k < ins.length; k++) {
                         var inp = ins[k];
                         if (inp.value) {
@@ -352,43 +573,130 @@ object HuaweiJsScripts {
                         var selText = (se.options && se.selectedIndex >= 0 && se.options[se.selectedIndex]) ? se.options[se.selectedIndex].text : se.value;
                         selects.push({ id: se.id || '', name: se.name || '', value: se.value || '', text: (selText || '').trim() });
                     }
+
+                    // 4. Collect inline script bodies (capped safely)
+                    var scripts = doc.querySelectorAll('script');
+                    for (var sc = 0; sc < scripts.length; sc++) {
+                        var scTxt = scripts[sc].textContent || '';
+                        if (scTxt.length > 20 && scTxt.length < 120000 && allScripts.length < 220000) {
+                            allScripts += '\n' + scTxt;
+                        }
+                    }
                 }
 
                 function findPairValue(keys) {
-                    for (var i = 0; i < tables.length; i++) {
-                        var row = tables[i];
-                        var label = (row[0] || '').toLowerCase();
+                    for (var i = 0; i < pairs.length; i++) {
+                        var label = (pairs[i][0] || '').toLowerCase();
                         for (var j = 0; j < keys.length; j++) {
-                            if (label.indexOf(keys[j].toLowerCase()) >= 0 && row[1] && row[1] !== ':') {
-                                var val = row[1].replace(/^:\s*/, '').trim();
+                            if (label.indexOf(keys[j].toLowerCase()) >= 0) {
+                                var val = (pairs[i][1] || '').trim();
                                 if (val) return val;
                             }
                         }
                     }
                     return null;
                 }
+                function findScriptString(regex) {
+                    var m = allScripts.match(regex);
+                    return (m && m[1]) ? m[1].trim() : null;
+                }
+                function unescapeJsStr(s) {
+                    if (!s) return s;
+                    return s.replace(/\\x([0-9A-Fa-f]{2})/g, function(_, h) {
+                        return String.fromCharCode(parseInt(h, 16));
+                    }).trim();
+                }
 
-                var model = findPairValue(['device model', 'product class', 'device type', 'model', 'طراز الجهاز']);
-                var hwVer = findPairValue(['hardware version', 'إصدار الأجهزة']);
-                var swVer = findPairValue(['software version', 'firmware version', 'إصدار البرنامج']);
+                var model = findPairValue(['device model', 'product class', 'product name', 'device type', 'model', 'طراز الجهاز']);
+                var hwVer = findPairValue(['hardware version', 'hw version', 'إصدار الأجهزة']);
+                var swVer = findPairValue(['software version', 'firmware version', 'sw version', 'إصدار البرنامج']);
                 var serial = findPairValue(['serial number', 'device sn', 'ont sn', 'sn']);
-                var uptime = findPairValue(['uptime', 'system up time', 'device up time', 'مدة التشغيل']);
-                var wanIp = findPairValue(['ip address', 'wan ip', 'external ip', 'ipv4 address']);
+                var uptime = findPairValue(['uptime', 'system up time', 'device up time', 'running time', 'مدة التشغيل']);
+                var wanIp = findPairValue(['external ip', 'wan ip', 'ipv4 address', 'ip address']);
                 if (wanIp && (wanIp.indexOf('192.168.') === 0 || wanIp.indexOf('10.') === 0 || wanIp.indexOf(':') >= 0)) {
-                    // Skip LAN IPs when looking for WAN IP
-                    if (!findPairValue(['external ip', 'wan ip'])) wanIp = null;
+                    var strictWan = findPairValue(['external ip', 'wan ip']);
+                    wanIp = (strictWan && strictWan.indexOf('192.168.') !== 0) ? strictWan : null;
                 }
                 var wanStatus = findPairValue(['wan status', 'connection status', 'ipv4 status', 'link status']);
-                var dslStatus = findPairValue(['dsl status', 'line status', 'modulation', 'xdsl', 'synchronization']);
-                var downRate = findPairValue(['actual rate(kbps)', 'downstream rate', 'downstream current rate', 'line rate (down)', 'downstream actual']);
-                var upRate = findPairValue(['upstream rate', 'upstream current rate', 'line rate (up)', 'upstream actual']);
-                var maxDown = findPairValue(['attainable rate', 'max rate', 'maximum rate', 'downstream max']);
+                var dslStatus = findPairValue(['dsl status', 'line status', 'modulation', 'xdsl', 'synchronization', 'dsl mode']);
+                var downRate = findPairValue(['actual rate(kbps)', 'downstream current rate', 'downstream rate', 'actual data rate(down)', 'line rate (down)', 'downstream actual']);
+                var upRate = findPairValue(['upstream current rate', 'upstream rate', 'actual data rate(up)', 'line rate (up)', 'upstream actual']);
+                var maxDown = findPairValue(['attainable rate(kbps)', 'downstream attainable', 'attainable rate', 'max rate', 'downstream max']);
                 var maxUp = findPairValue(['upstream attainable', 'upstream max']);
-                var snrDown = findPairValue(['snr margin', 'noise margin', 'downstream snr']);
+                var snrDown = findPairValue(['snr margin(db)', 'downstream snr', 'snr margin', 'noise margin']);
                 var snrUp = findPairValue(['upstream snr', 'upstream noise margin']);
-                var attDown = findPairValue(['line attenuation', 'attenuation', 'downstream attenuation']);
+                var attDown = findPairValue(['line attenuation(db)', 'downstream attenuation', 'line attenuation', 'attenuation']);
                 var attUp = findPairValue(['upstream attenuation']);
 
+                // Check Huawei JS global objects directly
+                for (var wi = 0; wi < wins.length; wi++) {
+                    var w = wins[wi];
+                    try {
+                        var devInfos = [w.deviceInfo, w.DeviceInfo, w.stDeviceInfo, w.g_stDeviceInfo];
+                        for (var di2 = 0; di2 < devInfos.length; di2++) {
+                            var inf = devInfos[di2];
+                            if (Array.isArray(inf) && inf[0]) inf = inf[0];
+                            if (!inf || typeof inf !== 'object') continue;
+                            if (!model) model = unescapeJsStr(inf.ModelName || inf.ProductClass || inf.model);
+                            if (!hwVer) hwVer = unescapeJsStr(inf.HardwareVersion || inf.hwVer);
+                            if (!swVer) swVer = unescapeJsStr(inf.SoftwareVersion || inf.swVer);
+                            if (!serial) serial = unescapeJsStr(inf.SerialNumber || inf.SN || inf.serial);
+                            if (!uptime && inf.UpTime) uptime = String(inf.UpTime) + 's';
+                        }
+                    } catch (_) {}
+                    try {
+                        var dslList = [w.dslInfo, w.DslInfo, w.LineInfo, w.stDslInfo, w.WanDslInterfaceConfig];
+                        for (var dl2 = 0; dl2 < dslList.length; dl2++) {
+                            var ds = dslList[dl2];
+                            if (Array.isArray(ds) && ds[0]) ds = ds[0];
+                            if (!ds || typeof ds !== 'object') continue;
+                            if (!dslStatus) dslStatus = unescapeJsStr(ds.Status || ds.LinkStatus || ds.ModulationType);
+                            if (!downRate && ds.DownstreamCurrRate) downRate = String(ds.DownstreamCurrRate) + ' kbps';
+                            if (!upRate && ds.UpstreamCurrRate) upRate = String(ds.UpstreamCurrRate) + ' kbps';
+                            if (!maxDown && ds.DownstreamMaxRate) maxDown = String(ds.DownstreamMaxRate) + ' kbps';
+                            if (!maxUp && ds.UpstreamMaxRate) maxUp = String(ds.UpstreamMaxRate) + ' kbps';
+                            if (!snrDown && ds.DownstreamNoiseMargin != null) snrDown = String(ds.DownstreamNoiseMargin);
+                            if (!snrUp && ds.UpstreamNoiseMargin != null) snrUp = String(ds.UpstreamNoiseMargin);
+                            if (!attDown && ds.DownstreamAttenuation != null) attDown = String(ds.DownstreamAttenuation);
+                            if (!attUp && ds.UpstreamAttenuation != null) attUp = String(ds.UpstreamAttenuation);
+                        }
+                    } catch (_) {}
+                    try {
+                        var wanLists = [w.WanPpp, w.WanIp, w.WanList, w.wanPpp, w.wanIp, w.PPPWanInfo, w.IPWanInfo];
+                        for (var wli = 0; wli < wanLists.length; wli++) {
+                            var wArr = wanLists[wli];
+                            if (!Array.isArray(wArr)) continue;
+                            for (var wj = 0; wj < wArr.length; wj++) {
+                                var wan = wArr[wj];
+                                if (!wan || typeof wan !== 'object') continue;
+                                var st = String(wan.Status || wan.ConnectionStatus || '');
+                                var ip = String(wan.ExternalIPAddress || wan.IPv4IPAddress || wan.IPAddress || '');
+                                if (ip && ip !== '0.0.0.0' && ip.indexOf('192.168.') !== 0 && !wanIp) wanIp = ip;
+                                if (st && st.toLowerCase().indexOf('connect') >= 0 && !wanStatus) wanStatus = st;
+                            }
+                        }
+                    } catch (_) {}
+                }
+
+                // Fallback: extract Huawei DN8245V-56 inline <script> assignments & constructors
+                if (!model) model = unescapeJsStr(findScriptString(/(?:ProductClass|ModelName|devModel)\s*[:=]\s*["']([^"']{3,40})["']/i));
+                if (!hwVer) hwVer = unescapeJsStr(findScriptString(/(?:HardwareVersion|hwVer)\s*[:=]\s*["']([^"']{2,40})["']/i));
+                if (!swVer) swVer = unescapeJsStr(findScriptString(/(?:SoftwareVersion|swVer)\s*[:=]\s*["']([^"']{3,60})["']/i));
+                if (!serial) serial = unescapeJsStr(findScriptString(/(?:SerialNumber|devSN|ontSN)\s*[:=]\s*["']([A-Za-z0-9\-]{6,40})["']/i));
+                if (!downRate) downRate = findScriptString(/DownstreamCurrRate\s*[:=]\s*["']?(\d{2,7})/i);
+                if (!upRate) upRate = findScriptString(/UpstreamCurrRate\s*[:=]\s*["']?(\d{2,7})/i);
+                if (!maxDown) maxDown = findScriptString(/DownstreamMaxRate\s*[:=]\s*["']?(\d{2,7})/i);
+                if (!maxUp) maxUp = findScriptString(/UpstreamMaxRate\s*[:=]\s*["']?(\d{2,7})/i);
+                if (!snrDown) snrDown = findScriptString(/DownstreamNoiseMargin\s*[:=]\s*["']?([\d.]{1,6})/i);
+                if (!snrUp) snrUp = findScriptString(/UpstreamNoiseMargin\s*[:=]\s*["']?([\d.]{1,6})/i);
+                if (!attDown) attDown = findScriptString(/DownstreamAttenuation\s*[:=]\s*["']?([\d.]{1,6})/i);
+                if (!attUp) attUp = findScriptString(/UpstreamAttenuation\s*[:=]\s*["']?([\d.]{1,6})/i);
+                if (!wanIp) {
+                    var ipCand = findScriptString(/ExternalIPAddress\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i);
+                    if (ipCand && ipCand !== '0.0.0.0' && ipCand.indexOf('192.168.') !== 0) wanIp = ipCand;
+                }
+
+                // Connected Devices & MAC filter entries
                 var devices = [];
                 var macRules = [];
                 var macRegex = /([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})/;
@@ -396,10 +704,15 @@ object HuaweiJsScripts {
                 var seenMacs = {};
                 var isMacFilterPage = urlLow.indexOf('macfilter') >= 0;
 
+                function isValidMacVal(m) {
+                    var u = (m || '').toUpperCase().replace(/-/g, ':');
+                    return u && u !== '00:00:00:00:00:00' && u !== 'FF:FF:FF:FF:FF:FF';
+                }
+
                 for (var i = 0; i < tables.length; i++) {
                     var rowStr = tables[i].join(' | ');
                     var mMatch = rowStr.match(macRegex);
-                    if (!mMatch) continue;
+                    if (!mMatch || !isValidMacVal(mMatch[0])) continue;
                     var mac = mMatch[0].toUpperCase();
                     var iMatch = rowStr.match(ipRegex);
                     if (iMatch) {
@@ -409,14 +722,14 @@ object HuaweiJsScripts {
                             var nameCandidate = '';
                             for (var cc = 0; cc < tables[i].length; cc++) {
                                 var cell = tables[i][cc];
-                                if (cell !== mMatch[0] && cell !== ip && cell.length >= 2 && cell.length <= 40 && !/^\d+$/.test(cell)) {
+                                if (cell !== mMatch[0] && cell !== ip && cell.length >= 2 && cell.length <= 42 && !/^\d+$/.test(cell) && !/^(online|offline|active|inactive|dhcp|static)$/i.test(cell)) {
                                     nameCandidate = cell;
                                     break;
                                 }
                             }
                             var connType = 'غير محدد';
                             var rLow = rowStr.toLowerCase();
-                            if (rLow.indexOf('5g') >= 0 || rLow.indexOf('wlan5') >= 0) connType = '5GHz';
+                            if (rLow.indexOf('5g') >= 0 || rLow.indexOf('wlan5') >= 0 || rLow.indexOf('ssid5') >= 0) connType = '5GHz';
                             else if (rLow.indexOf('2.4') >= 0 || rLow.indexOf('wlan1') >= 0 || rLow.indexOf('ssid1') >= 0) connType = '2.4GHz';
                             else if (rLow.indexOf('wlan') >= 0 || rLow.indexOf('ssid') >= 0 || rLow.indexOf('wi-fi') >= 0) connType = 'Wi-Fi';
                             else if (rLow.indexOf('lan') >= 0 || rLow.indexOf('eth') >= 0) connType = 'LAN';
@@ -428,10 +741,10 @@ object HuaweiJsScripts {
                     }
                 }
 
-                // Extract real JS-array Huawei device entries if available (UserDevices / GetLanUserDevInfo)
-                for (var wi = 0; wi < wins.length; wi++) {
-                    var w = wins[wi];
-                    var arrCandidates = [w.UserDevices, w.UserDevInfo, w.USERDeviceInfo, w.LanHostInfo];
+                // Huawei JS device arrays
+                for (var wi2 = 0; wi2 < wins.length; wi2++) {
+                    var w2 = wins[wi2];
+                    var arrCandidates = [w2.UserDevices, w2.UserDevInfo, w2.USERDeviceInfo, w2.LanHostInfo, w2.g_UserDevices, w2.UserDevinfo];
                     for (var ai = 0; ai < arrCandidates.length; ai++) {
                         var arr = arrCandidates[ai];
                         if (!arr || !arr.length) continue;
@@ -440,7 +753,7 @@ object HuaweiJsScripts {
                             if (!dev || typeof dev !== 'object') continue;
                             var dMac = String(dev.MacAddr || dev.MACAddress || dev.mac || '').toUpperCase();
                             var dIp = String(dev.IpAddr || dev.IPAddress || dev.ip || '');
-                            if (dMac && macRegex.test(dMac) && dIp && ipRegex.test(dIp) && !seenMacs[dMac]) {
+                            if (dMac && macRegex.test(dMac) && isValidMacVal(dMac) && dIp && ipRegex.test(dIp) && !seenMacs[dMac]) {
                                 seenMacs[dMac] = true;
                                 var port = String(dev.Port || dev.PortType || dev.InterfaceType || '').toLowerCase();
                                 var dtype = 'غير محدد';
@@ -449,7 +762,7 @@ object HuaweiJsScripts {
                                 else if (port.indexOf('wlan') >= 0 || port.indexOf('ssid') >= 0) dtype = 'Wi-Fi';
                                 else if (port.indexOf('lan') >= 0 || port.indexOf('eth') >= 0) dtype = 'LAN';
                                 devices.push({
-                                    name: String(dev.HostName || dev.DeviceName || dev.Name || ('جهاز ' + dIp)).trim(),
+                                    name: unescapeJsStr(String(dev.HostName || dev.DeviceName || dev.Name || ('جهاز ' + dIp))),
                                     ip: dIp,
                                     mac: dMac,
                                     type: dtype
@@ -459,6 +772,28 @@ object HuaweiJsScripts {
                     }
                 }
 
+                // Inline <script> new USERDevice(...) fallback
+                if (devices.length === 0 && allScripts.indexOf('USERDevice') >= 0) {
+                    var ctorRx = /new\s+(?:USERDevice|UserDevinfo|UserDevInfo|LanHost)\s*\(([\s\S]*?)\)/gi;
+                    var cm;
+                    while ((cm = ctorRx.exec(allScripts)) !== null) {
+                        var parts = cm[1].match(/"([^"]*)"|'([^']*)'/g) || [];
+                        var dIp2 = '', dMac2 = '', dName2 = '', dPort2 = '';
+                        for (var p = 0; p < parts.length; p++) {
+                            var pv = parts[p].slice(1, -1).trim();
+                            if (!dIp2 && ipRegex.test(pv)) dIp2 = pv;
+                            else if (!dMac2 && macRegex.test(pv) && isValidMacVal(pv)) dMac2 = pv.toUpperCase();
+                            else if (!dPort2 && /ssid|wlan|lan|eth|wifi|5g|2\.4/i.test(pv)) dPort2 = pv;
+                            else if (!dName2 && pv.length >= 2 && pv.length <= 42 && !/^(online|offline|dhcp|static|\d+|br\d+|InternetGateway)/i.test(pv) && pv.indexOf('.') < 0 && pv.indexOf(':') < 0) dName2 = pv;
+                        }
+                        if (dMac2 && dIp2 && !seenMacs[dMac2]) {
+                            seenMacs[dMac2] = true;
+                            devices.push({ name: unescapeJsStr(dName2) || ('جهاز ' + dIp2), ip: dIp2, mac: dMac2, type: dPort2 || 'غير محدد' });
+                        }
+                    }
+                }
+
+                // Wi-Fi extraction from inputs, JS globals, and tables
                 var wifi24 = null, wifi5 = null;
                 var wifiEnabled = null, wifiHidden = null, wifiChannel = null, wifiSecurity = null;
                 var is5gPage = urlLow.indexOf('?5g') >= 0 || urlLow.indexOf('wlan5') >= 0;
@@ -467,7 +802,7 @@ object HuaweiJsScripts {
                 for (var k = 0; k < inputs.length; k++) {
                     var item = inputs[k];
                     var key = (item.id + ' ' + item.name).toLowerCase();
-                    if (key.indexOf('ssid') >= 0 && key.indexOf('index') < 0 && item.value.length > 0 && item.value.length <= 64) {
+                    if (key.indexOf('ssid') >= 0 && key.indexOf('index') < 0 && key.indexOf('mac') < 0 && item.value.length > 0 && item.value.length <= 64) {
                         if (is5gPage || key.indexOf('5g') >= 0 || key.indexOf('wlan5') >= 0) {
                             if (!wifi5) wifi5 = item.value;
                         } else if (is24Page || !wifi24) {
@@ -477,14 +812,50 @@ object HuaweiJsScripts {
                         }
                     }
                 }
-
+                for (var wi3 = 0; wi3 < wins.length; wi3++) {
+                    var w3 = wins[wi3];
+                    var wlanArrays = [w3.WlanInfo, w3.AllWlanInfo, w3.WlanBasic, w3.Wlan, w3.wlanBasic];
+                    for (var wai = 0; wai < wlanArrays.length; wai++) {
+                        var wlArr = wlanArrays[wai];
+                        if (!Array.isArray(wlArr)) continue;
+                        for (var wk = 0; wk < wlArr.length; wk++) {
+                            var wl = wlArr[wk];
+                            if (!wl || typeof wl !== 'object') continue;
+                            var sName = unescapeJsStr(wl.ssid || wl.SSID || wl.Name);
+                            if (!sName || sName.indexOf('InternetGateway') === 0) continue;
+                            var bandStr = String(wl.band || wl.X_HW_Band || wl.Frequency || wl.domain || '').toLowerCase();
+                            var is5 = bandStr.indexOf('5') >= 0 || bandStr.indexOf('wlan5') >= 0 || bandStr.indexOf('wlanconfiguration.5') >= 0;
+                            if (is5 && !wifi5) {
+                                wifi5 = sName;
+                            } else if (!is5 && !wifi24) {
+                                wifi24 = sName;
+                            }
+                            if (wifiEnabled === null && (wl.enable != null || wl.Enable != null)) {
+                                var ev = wl.enable != null ? wl.enable : wl.Enable;
+                                wifiEnabled = (ev === 1 || ev === '1' || ev === true);
+                            }
+                            if (wifiHidden === null && (wl.wlHide != null || wl.SSIDAdvertisementEnabled != null)) {
+                                if (wl.wlHide != null) wifiHidden = (wl.wlHide === 1 || wl.wlHide === '1' || wl.wlHide === true);
+                                else wifiHidden = (wl.SSIDAdvertisementEnabled === 0 || wl.SSIDAdvertisementEnabled === '0' || wl.SSIDAdvertisementEnabled === false);
+                            }
+                            if (!wifiChannel && (wl.channel || wl.Channel)) wifiChannel = String(wl.channel || wl.Channel);
+                            if (!wifiSecurity && (wl.BeaconType || wl.WPAEncryptionModes)) wifiSecurity = String(wl.BeaconType || wl.WPAEncryptionModes);
+                        }
+                    }
+                }
+                if (!wifi24 && !wifi5) {
+                    var ssidPair = findPairValue(['ssid name', 'wlan ssid', 'ssid']);
+                    if (ssidPair && ssidPair.length <= 64) {
+                        if (is5gPage) wifi5 = ssidPair; else wifi24 = ssidPair;
+                    }
+                }
                 for (var ci2 = 0; ci2 < checkboxes.length; ci2++) {
                     var cItem = checkboxes[ci2];
                     var cKey = (cItem.id + ' ' + cItem.name).toLowerCase();
-                    if (cKey.indexOf('enablessid') >= 0 || cKey.indexOf('wl_enable') >= 0 || cKey === 'enable') {
+                    if (wifiEnabled === null && (cKey.indexOf('enablessid') >= 0 || cKey.indexOf('wl_enable') >= 0 || cKey.indexOf('wlenbl') >= 0 || cKey === 'enable')) {
                         wifiEnabled = cItem.checked;
                     }
-                    if (cKey.indexOf('hide') >= 0 || cKey.indexOf('broadcast') >= 0) {
+                    if (wifiHidden === null && (cKey.indexOf('hide') >= 0 || cKey.indexOf('broadcast') >= 0)) {
                         wifiHidden = (cKey.indexOf('broadcast') >= 0) ? !cItem.checked : cItem.checked;
                     }
                 }
@@ -494,6 +865,13 @@ object HuaweiJsScripts {
                     if (!wifiChannel && sKey.indexOf('channel') >= 0) wifiChannel = sItem.text || sItem.value;
                     if (!wifiSecurity && (sKey.indexOf('auth') >= 0 || sKey.indexOf('encrypt') >= 0 || sKey.indexOf('beacon') >= 0)) wifiSecurity = sItem.text || sItem.value;
                 }
+
+                var extractedCount = 0;
+                var checkVals = [model, hwVer, swVer, serial, uptime, wanIp, wanStatus, dslStatus, downRate, upRate, maxDown, maxUp, snrDown, snrUp, attDown, attUp, wifi24, wifi5];
+                for (var ec = 0; ec < checkVals.length; ec++) {
+                    if (checkVals[ec]) extractedCount++;
+                }
+                extractedCount += devices.length + macRules.length;
 
                 return JSON.stringify({
                     model: model,
@@ -523,7 +901,10 @@ object HuaweiJsScripts {
                     wifiSecurity: wifiSecurity,
                     docsScanned: docs.length,
                     rowsScanned: tables.length,
-                    pageUrl: window.location.href || ''
+                    pairsScanned: pairs.length,
+                    extractedFieldsCount: extractedCount,
+                    pageUrl: window.location.href || '',
+                    pageTitle: document.title || ''
                 });
             } catch (e) {
                 return JSON.stringify({ error: String(e) });

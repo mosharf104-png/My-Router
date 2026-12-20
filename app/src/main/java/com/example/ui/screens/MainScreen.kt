@@ -61,7 +61,7 @@ fun MainScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "${selectedTab.label} • v2.0",
+                                text = "${selectedTab.label} • v2.1",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.85f)
                             )
@@ -76,7 +76,7 @@ fun MainScreen(
                         IconButton(
                             onClick = {
                                 if (!actionStatus.isBusy) {
-                                    coroutineScope.launch { sessionEngine.syncAllData() }
+                                    sessionEngine.launchSyncAll()
                                 }
                             },
                             enabled = !actionStatus.isBusy,
