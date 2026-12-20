@@ -193,6 +193,16 @@ fun DebugTraceModal(
                                 "HTTPS: ${if (p.httpsReachable) "OK" else "NO"} • HTTP: ${if (p.httpReachable) "OK" else "NO"}",
                                 if (p.preferredUrl != null) StatusOnline else StatusOffline
                             )
+                            if (p.altHttpsReachable || p.altHttpReachable) {
+                                DebugStatRow(
+                                    "8443 / 8080",
+                                    "HTTPS: ${if (p.altHttpsReachable) "OK" else "NO"} • HTTP: ${if (p.altHttpReachable) "OK" else "NO"}",
+                                    StatusOnline
+                                )
+                            }
+                            p.diagnosticDetail?.let { diag ->
+                                DebugStatRow("التشخيص", diag, Color(0xFFD6C8EE))
+                            }
                         }
                     }
                 }

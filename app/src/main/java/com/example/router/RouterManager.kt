@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkCapabilities.TRANSPORT_CELLULAR
+import android.net.NetworkCapabilities.TRANSPORT_VPN
 import android.net.NetworkCapabilities.TRANSPORT_WIFI
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
@@ -13,6 +14,8 @@ import android.os.Build
 import android.util.Log
 import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -185,17 +188,20 @@ class RouterManager(private val context: Context) {
         val allNetworks = try { cm.allNetworks } catch (_: Exception) { emptyArray() }
         var foundWifi: Network? = null
         var hasCellular = false
+        var isVpnActive = false
 
         for (net in allNetworks) {
             val caps: NetworkCapabilities? = cm.getNetworkCapabilities(net)
             if (caps != null) {
                 if (caps.hasTransport(TRANSPORT_WIFI)) foundWifi = net
                 if (caps.hasTransport(TRANSPORT_CELLULAR)) hasCellular = true
+                if (caps.hasTransport(TRANSPORT_VPN)) isVpnActive = true
             }
         }
 
         val activeNetwork: Network? = cm.activeNetwork
         val activeCaps: NetworkCapabilities? = activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        if (activeCaps?.hasTransport(TRANSPORT_VPN) == true) isVpnActive = true
         val isActiveWifi = activeCaps?.hasTransport(TRANSPORT_WIFI) == true
         val targetWifi = if (isActiveWifi) activeNetwork else foundWifi
         wifiNetwork = targetWifi
@@ -204,6 +210,7 @@ class RouterManager(private val context: Context) {
         val isCellularOnly = !isWifiConnected && hasCellular
 
         var detectedGateway: String? = null
+        var fallbackRouteGateway: String? = null
         var localIp: String? = null
         var prefixLen: Int? = null
         var dnsServers: List<String> = emptyList()
@@ -213,10 +220,15 @@ class RouterManager(private val context: Context) {
             for (route in lp.routes) {
                 val gw: String? = route.gateway?.hostAddress
                 if (gw != null && RouterSecurityHelper.isValidPrivateLanIp(gw)) {
-                    detectedGateway = gw
-                    break
+                    if (route.isDefaultRoute) {
+                        detectedGateway = gw
+                        break
+                    } else if (fallbackRouteGateway == null) {
+                        fallbackRouteGateway = gw
+                    }
                 }
             }
+            if (detectedGateway == null) detectedGateway = fallbackRouteGateway
             for (linkAddr in lp.linkAddresses) {
                 val addr = linkAddr.address
                 if (addr is Inet4Address && !addr.isLoopbackAddress) {
@@ -240,6 +252,22 @@ class RouterManager(private val context: Context) {
                 if (info != null && info.frequency > 0) {
                     frequencyMhz = info.frequency
                 }
+                if (detectedGateway == null) {
+                    val rawGw = wm?.dhcpInfo?.gateway ?: 0
+                    if (rawGw != 0) {
+                        val dhcpGw = String.format(
+                            Locale.US,
+                            "%d.%d.%d.%d",
+                            rawGw and 0xff,
+                            rawGw shr 8 and 0xff,
+                            rawGw shr 16 and 0xff,
+                            rawGw shr 24 and 0xff
+                        )
+                        if (RouterSecurityHelper.isValidPrivateLanIp(dhcpGw)) {
+                            detectedGateway = dhcpGw
+                        }
+                    }
+                }
             } catch (_: Exception) {
             }
         }
@@ -254,6 +282,7 @@ class RouterManager(private val context: Context) {
         val snapshot = LocalNetworkSnapshot(
             isWifiConnected = isWifiConnected,
             isCellularOnly = isCellularOnly,
+            isVpnActive = isVpnActive,
             hasActiveNetwork = activeNetwork != null || isWifiConnected,
             gatewayIp = finalGateway,
             localIp = localIp,
@@ -267,9 +296,15 @@ class RouterManager(private val context: Context) {
         return snapshot
     }
 
+    private data class PortProbeOutcome(
+        val latencyMs: Long? = null,
+        val strategy: String? = null,
+        val errorDetail: String? = null
+    )
+
     /**
-     * Binds sockets strictly to the Wi-Fi network (when available) so Android never routes
-     * 192.168.1.1 over cellular data, then tests TCP reachability on ports 443 and 80.
+     * Probes ports 443, 80, 8443, and 8080 in parallel using Wi-Fi-bound sockets with automatic
+     * fallback to unbound sockets so Dual-SIM, VPN, and OEM routing quirks never silently fail.
      */
     suspend fun probeGateway(targetIp: String = _gatewayIp.value): GatewayProbeResult = withContext(Dispatchers.IO) {
         val cleanIp = targetIp.trim()
@@ -295,69 +330,139 @@ class RouterManager(private val context: Context) {
             return@withContext result
         }
 
+        if (snapshot.isVpnActive) {
+            logMessage("تنبيه: تم اكتشاف VPN نشط على الهاتف — قد يمنع الوصول إلى عنوان الراوتر المحلي $cleanIp")
+        }
+
         val targetNetwork: Network? = wifiNetwork
-        if (targetNetwork != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            logMessage("ربط فحص الاتصال بشبكة Wi-Fi مباشرة لتفادي بيانات الهاتف")
+        val (p443, p80, p8443, p8080) = coroutineScope {
+            val d443 = async { testTcpPortResilient(cleanIp, 443, targetNetwork, 3500) }
+            val d80 = async { testTcpPortResilient(cleanIp, 80, targetNetwork, 3500) }
+            val d8443 = async { testTcpPortResilient(cleanIp, 8443, targetNetwork, 2500) }
+            val d8080 = async { testTcpPortResilient(cleanIp, 8080, targetNetwork, 2500) }
+            listOf(d443.await(), d80.await(), d8443.await(), d8080.await())
         }
 
-        var httpsOk = false
-        var httpOk = false
-        var httpsMs: Long? = null
-        var httpMs: Long? = null
+        val httpsOk = p443.latencyMs != null
+        val httpOk = p80.latencyMs != null
+        val altHttpsOk = p8443.latencyMs != null
+        val altHttpOk = p8080.latencyMs != null
 
-        val httpsProbe = testTcpPort(cleanIp, 443, targetNetwork, 3000)
-        if (httpsProbe != null) {
-            httpsOk = true
-            httpsMs = httpsProbe
-            logMessage("المنفذ 443 (HTTPS) متاح على $cleanIp (${httpsProbe}ms)")
-        } else {
-            logMessage("المنفذ 443 (HTTPS) غير مستجيب على $cleanIp")
+        fun logPort(port: Int, outcome: PortProbeOutcome) {
+            if (outcome.latencyMs != null) {
+                logMessage("المنفذ $port متاح على $cleanIp (${outcome.latencyMs}ms عبر ${outcome.strategy})")
+            } else {
+                logMessage("المنفذ $port غير مستجيب على $cleanIp — السبب: ${outcome.errorDetail ?: "غير معروف"}")
+            }
         }
-
-        val httpProbe = testTcpPort(cleanIp, 80, targetNetwork, 3000)
-        if (httpProbe != null) {
-            httpOk = true
-            httpMs = httpProbe
-            logMessage("المنفذ 80 (HTTP) متاح على $cleanIp (${httpProbe}ms)")
-        } else {
-            logMessage("المنفذ 80 (HTTP) غير مستجيب على $cleanIp")
-        }
+        logPort(443, p443)
+        logPort(80, p80)
+        if (altHttpsOk) logPort(8443, p8443)
+        if (altHttpOk) logPort(8080, p8080)
 
         val preferred = when {
             httpsOk -> "https://$cleanIp"
             httpOk -> "http://$cleanIp"
+            altHttpsOk -> "https://$cleanIp:8443"
+            altHttpOk -> "http://$cleanIp:8080"
             else -> null
         }
 
+        val diagSummary = listOf(
+            "443:${p443.latencyMs?.let { "${it}ms" } ?: p443.errorDetail ?: "fail"}",
+            "80:${p80.latencyMs?.let { "${it}ms" } ?: p80.errorDetail ?: "fail"}",
+            if (altHttpsOk) "8443:${p8443.latencyMs}ms" else null,
+            if (altHttpOk) "8080:${p8080.latencyMs}ms" else null
+        ).filterNotNull().joinToString(" | ")
+
         val error = if (preferred == null) {
-            "تعذر الوصول إلى الراوتر على العنوان $cleanIp (المنفذان 443 و 80 غير مستجيبين). تأكد من الاتصال بنفس شبكة الواي فاي وصحة عنوان البوابة."
+            if (snapshot.isVpnActive) {
+                "تم اكتشاف تطبيق VPN نشط يمنع الوصول إلى الراوتر ($cleanIp). أوقف الـ VPN مؤقتًا ثم أعد المحاولة."
+            } else {
+                "لم يستجب الفحص المباشر للمنافذ على $cleanIp. يمكنك المتابعة بالمحاولة المباشرة عبر المتصفح المدمج أو التحقق من عنوان البوابة وفتح http://$cleanIp في Chrome."
+            }
         } else null
 
         val result = GatewayProbeResult(
             gatewayIp = cleanIp,
             httpsReachable = httpsOk,
             httpReachable = httpOk,
+            altHttpsReachable = altHttpsOk,
+            altHttpReachable = altHttpOk,
             preferredUrl = preferred,
-            httpsLatencyMs = httpsMs,
-            httpLatencyMs = httpMs,
+            httpsLatencyMs = p443.latencyMs,
+            httpLatencyMs = p80.latencyMs,
+            diagnosticDetail = diagSummary,
             errorMessage = error
         )
         _probeResult.value = result
         return@withContext result
     }
 
-    private fun testTcpPort(host: String, port: Int, network: Network?, timeoutMs: Int): Long? {
+    private fun testTcpPortResilient(
+        host: String,
+        port: Int,
+        network: Network?,
+        timeoutMs: Int
+    ): PortProbeOutcome {
+        val errors = mutableListOf<String>()
+
+        // Strategy 1: Network SocketFactory (cleanest on Dual-SIM / VoLTE Android devices)
+        if (network != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val res = attemptSocketConnect(host, port, timeoutMs, "wifiFactory") {
+                network.socketFactory.createSocket()
+            }
+            if (res.latencyMs != null) return res
+            res.errorDetail?.let { errors.add("SF:$it") }
+
+            // Strategy 2: Manual bindSocket (if socketFactory didn't already get an explicit refusal)
+            val isExplicitRefusal = res.errorDetail?.contains("ECONNREFUSED", ignoreCase = true) == true ||
+                res.errorDetail?.contains("refused", ignoreCase = true) == true
+            if (!isExplicitRefusal) {
+                val res2 = attemptSocketConnect(host, port, timeoutMs, "wifiBind") {
+                    Socket().also { network.bindSocket(it) }
+                }
+                if (res2.latencyMs != null) return res2
+                res2.errorDetail?.let { errors.add("BS:$it") }
+            }
+        }
+
+        // Strategy 3: Unbound Socket fallback (covers OEM bindSocket restrictions & LAN split-tunneling)
+        val res3 = attemptSocketConnect(host, port, timeoutMs, "direct") { Socket() }
+        if (res3.latencyMs != null) return res3
+        res3.errorDetail?.let { errors.add("D:$it") }
+
+        return PortProbeOutcome(
+            latencyMs = null,
+            errorDetail = errors.distinct().firstOrNull() ?: "unreachable"
+        )
+    }
+
+    private inline fun attemptSocketConnect(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+        strategyName: String,
+        socketProvider: () -> Socket
+    ): PortProbeOutcome {
         var socket: Socket? = null
         val start = System.currentTimeMillis()
         return try {
-            socket = Socket()
-            if (network != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                network.bindSocket(socket)
-            }
+            socket = socketProvider()
             socket.connect(InetSocketAddress(host, port), timeoutMs)
-            System.currentTimeMillis() - start
-        } catch (_: Exception) {
-            null
+            PortProbeOutcome(
+                latencyMs = System.currentTimeMillis() - start,
+                strategy = strategyName
+            )
+        } catch (e: Exception) {
+            val shortMsg = when (e) {
+                is java.net.SocketTimeoutException -> "timeout"
+                is java.net.ConnectException -> "refused"
+                is java.net.NoRouteToHostException -> "no-route"
+                is SecurityException -> "denied"
+                else -> e.javaClass.simpleName
+            }
+            PortProbeOutcome(errorDetail = shortMsg)
         } finally {
             try {
                 socket?.close()

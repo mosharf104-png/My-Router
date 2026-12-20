@@ -243,19 +243,38 @@ fun LoginScreen(
 
         coroutineScope.launch {
             val probe = routerManager.probeGateway(host)
-            val targetUrl = when {
-                forceHttp && probe.httpReachable -> "http://$host"
-                probe.preferredUrl != null -> probe.preferredUrl
-                else -> null
-            }
-            if (targetUrl == null) {
+            val snap = routerManager.networkSnapshot.value
+            if (!snap.isWifiConnected) {
                 isConnecting = false
                 routerManager.setAuthState(
                     RouterAuthState.Error(
-                        probe.errorMessage ?: "تعذر الوصول إلى الراوتر على العنوان $host"
+                        probe.errorMessage ?: "لا يوجد اتصال بشبكة واي فاي. اتصل براوتر WE ثم أعد المحاولة."
                     )
                 )
                 return@launch
+            }
+            if (snap.isVpnActive && probe.preferredUrl == null) {
+                isConnecting = false
+                routerManager.setAuthState(
+                    RouterAuthState.Error(
+                        probe.errorMessage ?: "تم اكتشاف VPN نشط يمنع الوصول للراوتر المحلي ($host)."
+                    )
+                )
+                return@launch
+            }
+
+            // Do NOT hard-block login if raw TCP socket probe failed on a connected Wi-Fi network
+            // (some OEM ROMs / Dual-SIM stacks block Java Socket probes while WebView works fine).
+            val targetUrl = when {
+                forceHttp && probe.altHttpReachable && !probe.httpReachable -> "http://$host:8080"
+                forceHttp -> "http://$host"
+                probe.preferredUrl != null -> probe.preferredUrl
+                else -> {
+                    routerManager.logMessage(
+                        "لم ينجح فحص المنافذ المسبق (${probe.diagnosticDetail ?: "unknown"}) — يتم تجربة الاتصال المباشر عبر صفحة الراوتر..."
+                    )
+                    "https://$host"
+                }
             }
             triedHttpFallback = targetUrl.startsWith("http://")
             routerManager.setAuthState(RouterAuthState.LoadingLoginPage(targetUrl))
@@ -326,27 +345,27 @@ fun LoginScreen(
                             textAlign = TextAlign.Center
                         )
 
-                        // Live Wi-Fi status pill
+                        // Live Wi-Fi status pill (LTR-isolated IP/speed so values never wrap or flip under RTL)
                         val pillColor = when {
+                            snapshot.isVpnActive -> StatusWarning
                             snapshot.isWifiConnected -> StatusOnline
                             snapshot.isCellularOnly -> StatusWarning
                             else -> StatusOffline
                         }
-                        val pillText = when {
-                            snapshot.isWifiConnected ->
-                                "متصل بالواي فاي • ${snapshot.localIp ?: "LAN"}" +
-                                    (snapshot.wifiLinkSpeedMbps?.let { " • $it Mbps" } ?: "")
-                            snapshot.isCellularOnly -> "بيانات الموبايل فقط — اتصل بالواي فاي"
-                            else -> "غير متصل بشبكة واي فاي"
+                        val statusLabel = when {
+                            snapshot.isVpnActive -> "VPN نشط"
+                            snapshot.isWifiConnected -> "متصل بالواي فاي"
+                            snapshot.isCellularOnly -> "بيانات الموبايل فقط"
+                            else -> "غير متصل بالواي فاي"
                         }
                         Surface(
                             color = Color.Black.copy(alpha = 0.25f),
                             shape = RoundedCornerShape(50)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -355,10 +374,30 @@ fun LoginScreen(
                                         .background(pillColor)
                                 )
                                 Text(
-                                    text = pillText,
+                                    text = statusLabel,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
+                                if (snapshot.isWifiConnected) {
+                                    Text(
+                                        text = "\u2066${snapshot.localIp ?: "LAN"}\u2069",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.9f),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    snapshot.wifiLinkSpeedMbps?.let { spd ->
+                                        Text(
+                                            text = "\u2066$spd Mbps\u2069",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White.copy(alpha = 0.8f),
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -401,7 +440,7 @@ fun LoginScreen(
                             )
                         }
 
-                        // Cellular-only real warning
+                        // Cellular-only / disconnected warning
                         AnimatedVisibility(visible = !snapshot.isWifiConnected) {
                             Surface(
                                 color = MaterialTheme.colorScheme.errorContainer,
@@ -425,7 +464,37 @@ fun LoginScreen(
                                             "فعّل الواي فاي واتصل بشبكة راوتر WE قبل الضغط على اتصال."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        textAlign = TextAlign.Start,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+
+                        // Active VPN warning
+                        AnimatedVisibility(visible = snapshot.isWifiConnected && snapshot.isVpnActive) {
+                            Surface(
+                                color = StatusWarning.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.VpnLock,
+                                        contentDescription = null,
+                                        tint = StatusWarning
+                                    )
+                                    Text(
+                                        text = "تم اكتشاف اتصال VPN نشط. قد يمنع الوصول إلى صفحة الراوتر المحلية (192.168.1.1) — أوقفه مؤقتًا إن تعذر الاتصال.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Start,
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
                             }
@@ -572,7 +641,9 @@ fun LoginScreen(
                                     Text(
                                         text = statusBanner.first,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = statusBanner.second
+                                        color = statusBanner.second,
+                                        textAlign = TextAlign.Start,
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
                             }
@@ -744,8 +815,11 @@ fun LoginScreen(
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
                                         if (view == null) return
+                                        if (url.isNullOrBlank() || url.startsWith("chrome-error://") || url.startsWith("about:")) {
+                                            return
+                                        }
                                         val base = loginAttemptUrl ?: "http://${gatewayInput.trim()}"
-                                        routerManager.logMessage("اكتمل تحميل صفحة الراوتر")
+                                        routerManager.logMessage("اكتمل تحميل صفحة الراوتر: $url")
                                         coroutineScope.launch {
                                             delay(600)
                                             inspectAuthPage(view, gatewayInput.trim(), base)
@@ -794,13 +868,22 @@ fun LoginScreen(
                                                 triedHttpFallback = true
                                                 val httpUrl = "http://${gatewayInput.trim()}"
                                                 loginAttemptUrl = httpUrl
+                                                routerManager.setAuthState(RouterAuthState.LoadingLoginPage(httpUrl))
                                                 routerManager.logMessage("تجربة التحويل التلقائي إلى $httpUrl")
                                                 view?.loadUrl(httpUrl)
                                             } else {
                                                 isConnecting = false
                                                 loginAttemptUrl = null
+                                                val diag = probeResult?.diagnosticDetail
+                                                val cleartextHint = if (desc.contains("CLEARTEXT", ignoreCase = true)) {
+                                                    "\nملاحظة: عنوان البوابة غير مدرج ضمن قائمة HTTP المحلية المسموح بها."
+                                                } else ""
+                                                val detailSuffix = if (!diag.isNullOrBlank()) "\n[$diag]" else ""
                                                 routerManager.setAuthState(
-                                                    RouterAuthState.Error("تعذر فتح صفحة الراوتر: $desc")
+                                                    RouterAuthState.Error(
+                                                        message = "تعذر فتح صفحة الراوتر ($desc). تأكد من إيقاف أي VPN أو DNS خاص، ومن أن صفحة http://${gatewayInput.trim()} تفتح من المتصفح.$cleartextHint$detailSuffix",
+                                                        canRetryWithHttp = !triedHttpFallback
+                                                    )
                                                 )
                                             }
                                         }

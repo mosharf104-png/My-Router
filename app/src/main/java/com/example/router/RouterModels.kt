@@ -25,6 +25,7 @@ sealed class RouterAuthState {
 data class LocalNetworkSnapshot(
     val isWifiConnected: Boolean = false,
     val isCellularOnly: Boolean = false,
+    val isVpnActive: Boolean = false,
     val hasActiveNetwork: Boolean = false,
     val gatewayIp: String = "192.168.1.1",
     val localIp: String? = null,
@@ -42,9 +43,12 @@ data class GatewayProbeResult(
     val gatewayIp: String,
     val httpsReachable: Boolean = false,
     val httpReachable: Boolean = false,
+    val altHttpsReachable: Boolean = false,
+    val altHttpReachable: Boolean = false,
     val preferredUrl: String? = null,
     val httpsLatencyMs: Long? = null,
     val httpLatencyMs: Long? = null,
+    val diagnosticDetail: String? = null,
     val errorMessage: String? = null
 )
 
