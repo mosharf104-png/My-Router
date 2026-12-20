@@ -272,10 +272,32 @@ fun DashboardTab(
                     info.downstreamRateKbps, info.upstreamRateKbps, info.snrDownDb
                 ).any { !it.isNullOrBlank() }
 
+                if (info.downstreamRateKbps != null || info.upstreamRateKbps != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        LineSpeedTile(
+                            title = "سرعة التنزيل",
+                            value = formatSpeedWithMbps(info.downstreamRateKbps),
+                            icon = Icons.Default.Download,
+                            tint = StatusOnline,
+                            modifier = Modifier.weight(1f)
+                        )
+                        LineSpeedTile(
+                            title = "سرعة الرفع",
+                            value = formatSpeedWithMbps(info.upstreamRateKbps),
+                            icon = Icons.Default.Upload,
+                            tint = Band5Color,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
                 if (!hasAnyLiveField) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "اضغط «تحديث كل البيانات» بالأعلى ليسحب التطبيق معلومات الراوتر وخط VDSL2 مباشرة في الخلفية.",
+                            text = "اضغط «تحديث كل البيانات» بالأعلى ليسحب التطبيق بيانات الخط (التنزيل والرفع والتشويش) ومعلومات الراوتر مباشرة.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -295,11 +317,12 @@ fun DashboardTab(
                     InfoRow("حالة خط DSL / WAN", info.dslStatus ?: info.wanStatus ?: "—", Icons.Default.CheckCircle)
                     info.wanIp?.let { InfoRow("عنوان WAN IP", it, Icons.Default.Language) }
                     info.uptime?.let { InfoRow("مدة التشغيل", it, Icons.Default.Timer) }
-                    info.downstreamRateKbps?.let { InfoRow("سرعة التحميل (Down)", it, Icons.Default.Download) }
-                    info.upstreamRateKbps?.let { InfoRow("سرعة الرفع (Up)", it, Icons.Default.Upload) }
-                    info.maxDownstreamKbps?.let { InfoRow("أقصى سرعة تحميل", it, Icons.AutoMirrored.Filled.TrendingUp) }
-                    info.snrDownDb?.let { InfoRow("هامش التشويش (SNR)", it, Icons.Default.SignalCellularAlt) }
-                    info.attenuationDownDb?.let { InfoRow("التوهين (Attenuation)", it, Icons.Default.Timeline) }
+                    info.maxDownstreamKbps?.let { InfoRow("أقصى سرعة تنزيل للخط", formatSpeedWithMbps(it), Icons.AutoMirrored.Filled.TrendingUp) }
+                    info.maxUpstreamKbps?.let { InfoRow("أقصى سرعة رفع للخط", formatSpeedWithMbps(it), Icons.AutoMirrored.Filled.TrendingUp) }
+                    info.snrDownDb?.let { InfoRow("هامش التشويش تنزيل (SNR Down)", "$it dB", Icons.Default.SignalCellularAlt) }
+                    info.snrUpDb?.let { InfoRow("هامش التشويش رفع (SNR Up)", "$it dB", Icons.Default.SignalCellularAlt) }
+                    info.attenuationDownDb?.let { InfoRow("التوهين تنزيل (Attenuation Down)", "$it dB", Icons.Default.Timeline) }
+                    info.attenuationUpDb?.let { InfoRow("التوهين رفع (Attenuation Up)", "$it dB", Icons.Default.Timeline) }
                 }
             }
         }
@@ -486,3 +509,55 @@ fun InfoRow(
         Text(text = value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = valueColor)
     }
 }
+
+@Composable
+private fun LineSpeedTile(
+    title: String,
+    value: String,
+    icon: ImageVector,
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = tint.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.ExtraBold,
+                color = tint
+            )
+        }
+    }
+}
+
+private fun formatSpeedWithMbps(raw: String?): String {
+    if (raw.isNullOrBlank()) return "—"
+    val clean = raw.trim()
+    val num = Regex("(\\d+(?:\\.\\d+)?)").find(clean)?.value?.toDoubleOrNull() ?: return clean
+    return if (clean.contains("mbps", ignoreCase = true)) {
+        String.format(java.util.Locale.US, "%.1f Mbps", num)
+    } else {
+        // Huawei DSL rates are reported in kbps
+        val mbps = num / 1000.0
+        if (mbps >= 1.0) {
+            String.format(java.util.Locale.US, "%.1f Mbps (%d kbps)", mbps, num.toLong())
+        } else {
+            "${num.toLong()} kbps"
+        }
+    }
+}
+

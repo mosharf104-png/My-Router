@@ -38,16 +38,85 @@ object HuaweiResponseParser {
         if (isLoginHtml(html)) return Triple(false, emptyList(), "login_redirect")
 
         val low = html.lowercase()
-        val hasMarkers = path.lowercase().contains("userdev") ||
-            path.lowercase().contains("lanuser") ||
+        val pathLow = path.lowercase()
+        val hasMarkers = pathLow.contains("getlanuserdevinfo") ||
+            pathLow.contains("userdev") ||
+            pathLow.contains("lanuser") ||
             low.contains("userdevice") ||
             low.contains("userdevinfo") ||
-            low.contains("mac address")
+            low.contains("mac address") ||
+            (low.contains("macaddr") && low.contains("ipaddr"))
         if (!hasMarkers) return Triple(false, emptyList(), "device_page_markers_missing")
 
         val seen = mutableSetOf<String>()
         val result = mutableListOf<ConnectedDevice>()
 
+        // Branch 1: JSON array or object returned by some DN8245V-56 GetLanUserDevInfo.asp builds
+        val trimmed = html.trim()
+        if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+            try {
+                val arr: JSONArray? = when {
+                    trimmed.startsWith("[") -> JSONArray(trimmed)
+                    else -> {
+                        val obj = JSONObject(trimmed)
+                        obj.optJSONArray("devices")
+                            ?: obj.optJSONArray("UserDevinfo")
+                            ?: obj.optJSONArray("data")
+                            ?: obj.optJSONArray("list")
+                    }
+                }
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val rawMac = item.optString("MacAddr")
+                            .ifBlank { item.optString("MACAddress") }
+                            .ifBlank { item.optString("mac") }
+                            .trim()
+                        val rawIp = item.optString("IpAddr")
+                            .ifBlank { item.optString("IPAddress") }
+                            .ifBlank { item.optString("ip") }
+                            .trim()
+                        if (!RouterSecurityHelper.isValidMacAddress(rawMac) || rawIp.isEmpty()) continue
+                        val normMac = RouterSecurityHelper.normalizeMac(rawMac)
+                        if (normMac == "00:00:00:00:00:00" || normMac == "FF:FF:FF:FF:FF:FF") continue
+                        if (seen.add(normMac)) {
+                            val rawName = item.optString("HostName")
+                                .ifBlank { item.optString("Name") }
+                                .ifBlank { item.optString("DeviceName") }
+                                .ifBlank { item.optString("name") }
+                            val rawPort = item.optString("Port")
+                                .ifBlank { item.optString("PortID") }
+                                .ifBlank { item.optString("DevType") }
+                                .ifBlank { item.optString("port") }
+                                .lowercase()
+                            val connType = when {
+                                rawPort.contains("5") || rawPort.contains("wlan5") || rawPort.contains("ssid5") -> "5GHz"
+                                rawPort.contains("2.4") || rawPort.contains("wlan1") || rawPort.contains("ssid1") -> "2.4GHz"
+                                rawPort.contains("wlan") || rawPort.contains("ssid") || rawPort.contains("wifi") -> "Wi-Fi"
+                                rawPort.contains("lan") || rawPort.contains("eth") -> "LAN"
+                                else -> "غير محدد"
+                            }
+                            result.add(
+                                ConnectedDevice(
+                                    id = normMac,
+                                    name = unescapeHuaweiJs(rawName) ?: "جهاز $rawIp",
+                                    ipAddress = rawIp,
+                                    macAddress = normMac,
+                                    connectionType = connType
+                                )
+                            )
+                        }
+                    }
+                    if (result.isNotEmpty() || arr.length() == 0) {
+                        return Triple(true, result, null)
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall through to Huawei JS constructor / HTML table parsers
+            }
+        }
+
+        // Branch 2: Huawei JS constructors ("new USERDevice(...)")
         for (match in USER_DEV_CTOR_REGEX.findAll(html)) {
             val args = QUOTED_ARG_REGEX.findAll(match.groupValues[1])
                 .map { (it.groupValues[1].ifEmpty { it.groupValues[2] }).trim() }
@@ -92,7 +161,7 @@ object HuaweiResponseParser {
             }
         }
 
-        // Fallback: parse HTML table rows if no JS constructors were found
+        // Branch 3: Fallback HTML table rows if no JSON/JS constructors were found
         if (result.isEmpty()) {
             for (rowMatch in TABLE_ROW_REGEX.findAll(html)) {
                 val rowText = rowMatch.groupValues[1]
@@ -128,6 +197,16 @@ object HuaweiResponseParser {
             }
         }
 
+        // Strict guard: a wrapper ASP page (e.g. userdevinfo1.asp) containing NO device table/constructor
+        // markers must NEVER be treated as a valid empty list that wipes real cached devices.
+        val hasRealListStructure = low.contains("mac address") ||
+            low.contains("userdevice") ||
+            low.contains("userdevinfo") ||
+            low.contains("macaddr") ||
+            pathLow.contains("getlanuserdevinfo")
+        if (result.isEmpty() && !hasRealListStructure) {
+            return Triple(false, emptyList(), "device_wrapper_without_list")
+        }
         return Triple(true, result, null)
     }
 
@@ -147,16 +226,17 @@ object HuaweiResponseParser {
         val swVer = matchGroup("(?:SoftwareVersion|swVer)\\s*[:=]\\s*[\"']([^\"']{3,60})[\"']")
         val serial = matchGroup("(?:SerialNumber|devSN|ontSN)\\s*[:=]\\s*[\"']([A-Za-z0-9\\-]{6,40})[\"']")
         val uptime = matchGroup("UpTime\\s*[:=]\\s*[\"']?(\\d{1,12})")?.let { "${it}s" }
-        val downRate = matchGroup("DownstreamCurrRate\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val upRate = matchGroup("UpstreamCurrRate\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val maxDown = matchGroup("DownstreamMaxRate\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val maxUp = matchGroup("UpstreamMaxRate\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val snrDown = matchGroup("DownstreamNoiseMargin\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val snrUp = matchGroup("UpstreamNoiseMargin\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val attDown = matchGroup("DownstreamAttenuation\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val attUp = matchGroup("UpstreamAttenuation\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val wanIpCand = matchGroup("ExternalIPAddress\\s*[:=]\\s*[\"'](\\d{1,3}(?:\\.\\d{1,3}){3})[\"']")
-        val wanIp = wanIpCand?.takeIf { it != "0.0.0.0" && !it.startsWith("192.168.") }
+        val downRate = matchGroup("(?:DownstreamCurrRate|DownstreamLineRate|DownstreamActualDataRate|ActualDataRateDown|X_HW_DownstreamCurrRate|ds_rate|DownRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        val upRate = matchGroup("(?:UpstreamCurrRate|UpstreamLineRate|UpstreamActualDataRate|ActualDataRateUp|X_HW_UpstreamCurrRate|us_rate|UpRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        val maxDown = matchGroup("(?:DownstreamMaxRate|AttainableDataRateDown|MaxDownRate|DownstreamAttainableRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        val maxUp = matchGroup("(?:UpstreamMaxRate|AttainableDataRateUp|MaxUpRate|UpstreamAttainableRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        val snrDown = matchGroup("(?:DownstreamNoiseMargin|NoiseMarginDown|SNRDown|DownSNR)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
+        val snrUp = matchGroup("(?:UpstreamNoiseMargin|NoiseMarginUp|SNRUp|UpSNR)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
+        val attDown = matchGroup("(?:DownstreamAttenuation|LineAttenuationDown|AttenuationDown|DownAttenuation)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
+        val attUp = matchGroup("(?:UpstreamAttenuation|LineAttenuationUp|AttenuationUp|UpAttenuation)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
+        val dslStatus = matchGroup("(?:LinkStatus|DslStatus|X_HW_DslStatus|ConnectionStatus)\\s*[:=]\\s*[\"']([^\"']{2,32})[\"']")
+        val wanIpCand = matchGroup("(?:ExternalIPAddress|IPv4IPAddress|WanIP|IPAddress)\\s*[:=]\\s*[\"'](\\d{1,3}(?:\\.\\d{1,3}){3})[\"']")
+        val wanIp = wanIpCand?.takeIf { it != "0.0.0.0" && !it.startsWith("192.168.") && !it.startsWith("10.") }
 
         val pathLow = path.lowercase()
         val is5g = pathLow.contains("?5g") || pathLow.contains("wlan5")
@@ -166,7 +246,7 @@ object HuaweiResponseParser {
 
         val hasAnything = listOf(
             model, hwVer, swVer, serial, uptime, downRate, upRate, maxDown, maxUp,
-            snrDown, snrUp, attDown, attUp, wanIp, ssid
+            snrDown, snrUp, attDown, attUp, dslStatus, wanIp, ssid
         ).any { !it.isNullOrBlank() }
         if (!hasAnything) return null
 
@@ -184,6 +264,7 @@ object HuaweiResponseParser {
             snrUp?.let { put("snrUp", it) }
             attDown?.let { put("attDown", it) }
             attUp?.let { put("attUp", it) }
+            dslStatus?.let { put("dslStatus", it) }
             wanIp?.let { put("wanIp", it) }
             if (ssid != null) {
                 if (is5g) {

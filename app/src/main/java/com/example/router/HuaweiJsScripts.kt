@@ -89,16 +89,24 @@ object HuaweiJsScripts {
                 __gatherWins(window, wins, 0);
                 function emit(kind, method, url, body, status, respText) {
                     try {
+                        var urlStr = String(url || '');
                         if (window.WeRouterRecorder && typeof window.WeRouterRecorder.onNetworkEvent === 'function') {
                             window.WeRouterRecorder.onNetworkEvent(JSON.stringify({
                                 kind: kind,
                                 method: String(method || 'GET').toUpperCase(),
-                                url: __redactText(url || ''),
+                                url: __redactText(urlStr),
                                 body: __redactText(body || ''),
                                 status: Number(status || 0),
                                 responsePreview: __redactText(respText || ''),
                                 timestampMs: Date.now()
                             }));
+                        }
+                        // Forward full untruncated payload ONLY for safe read-only telemetry endpoints
+                        var uLow = urlStr.toLowerCase();
+                        if (Number(status) === 200 && respText && respText.length > 10 &&
+                            (uLow.indexOf('getlanuserdevinfo') >= 0 || uLow.indexOf('getwanlist') >= 0 || uLow.indexOf('getdslinfo') >= 0) &&
+                            window.WeRouterRecorder && typeof window.WeRouterRecorder.onTelemetryResponse === 'function') {
+                            window.WeRouterRecorder.onTelemetryResponse(urlStr, String(respText).substring(0, 120000));
                         }
                     } catch (_) {}
                 }
@@ -203,6 +211,39 @@ object HuaweiJsScripts {
             return window.__weBatchFetchResult || JSON.stringify({ pending: false, results: [] });
         })();
     """.trimIndent()
+
+    /**
+     * Triggers real authenticated POST (fallback GET) fetches for Huawei DN8245V-56 XHR telemetry
+     * endpoints confirmed to return HTTP 200 (GetLanUserDevInfo.asp, getwanlist.asp).
+     */
+    fun buildPostTelemetryScript(paths: List<String>): String {
+        val jsList = paths.distinct().joinToString(",") { RouterSecurityHelper.quoteForJs(it) }
+        return """
+            (function() {
+                window.__wePostTelemetryDone = false;
+                var paths = [$jsList];
+                var remaining = paths.length;
+                if (remaining === 0) { window.__wePostTelemetryDone = true; return 'empty'; }
+                function finishOne() {
+                    remaining--;
+                    if (remaining <= 0) window.__wePostTelemetryDone = true;
+                }
+                for (var i = 0; i < paths.length; i++) {
+                    (function(p) {
+                        fetch(p, {
+                            method: 'POST',
+                            credentials: 'include',
+                            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }
+                        }).then(function(r) {
+                            if (r.ok) return r.text();
+                            return '';
+                        }).catch(function() { return ''; }).then(function() { finishOne(); });
+                    })(paths[i]);
+                }
+                return 'started';
+            })();
+        """.trimIndent()
+    }
 
     /**
      * Checks document readiness and optionally reports whether a target selector exists.
@@ -1079,7 +1120,7 @@ object HuaweiJsScripts {
                     pairsScanned: pairs.length,
                     extractedFieldsCount: extractedCount,
                     pageFound: (docs.length > 0 && (tables.length > 0 || pairs.length > 0 || extractedCount > 0)),
-                    isDevicesPage: (urlLow.indexOf('userdev') >= 0 || urlLow.indexOf('lanuser') >= 0),
+                    isDevicesPage: (devices.length > 0 || ((urlLow.indexOf('getlanuserdevinfo') >= 0) && tables.length > 0)),
                     parseError: null,
                     pageUrl: window.location.href || '',
                     pageTitle: document.title || ''

@@ -72,6 +72,20 @@ class HuaweiSessionEngine(
         replay = 16,
         extraBufferCapacity = 64
     )
+    private val navCompletedFlow = MutableSharedFlow<Pair<Long, String>>(
+        replay = 4,
+        extraBufferCapacity = 16
+    )
+    private val alertSignalFlow = MutableSharedFlow<Pair<Long, String>>(
+        replay = 4,
+        extraBufferCapacity = 16
+    )
+
+    // Session-level caches eliminating repeated 404 fetches and redundant route scanning
+    private val knownMissingPaths = ConcurrentHashMap.newKeySet<String>()
+    private val workingTargetPaths = ConcurrentHashMap<RouterPageTarget, String>()
+    @Volatile
+    private var lastDevicesTelemetryMs: Long = 0L
 
     // Per-navigation token table eliminating single-callback race conditions on redirects
     private val navTokenSeq = AtomicLong(0L)
@@ -102,19 +116,59 @@ class HuaweiSessionEngine(
                     val host = Uri.parse(url).host
                     if (!RouterSecurityHelper.isTrustedLocalHost(host, currentHost)) return
                 }
+                val status = obj.optInt("status", 0)
+                val cleanPath = try {
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        Uri.parse(url).path ?: ""
+                    } else {
+                        url.substringBefore("?")
+                    }
+                } catch (_: Exception) {
+                    url.substringBefore("?")
+                }
+                if (status == 404 && cleanPath.startsWith("/")) {
+                    knownMissingPaths.add(cleanPath)
+                }
                 val event = CapturedNetworkEvent(
                     kind = obj.optString("kind", "xhr"),
                     method = obj.optString("method", "GET").uppercase(),
                     url = RouterSecurityHelper.sanitizeForLog(url),
                     sanitizedBody = RouterSecurityHelper.sanitizeForLog(obj.optString("body", "")),
-                    status = obj.optInt("status", 0),
+                    status = status,
                     sanitizedResponsePreview = RouterSecurityHelper.sanitizeForLog(obj.optString("responsePreview", "")),
                     timestampMs = obj.optLong("timestampMs", System.currentTimeMillis())
                 )
                 routerManager.recordCapturedEvent(event)
                 networkEventFlow.tryEmit(event)
-                if (event.method != "GET" || event.status >= 400) {
+                if (event.method != "GET" || (event.status >= 400 && cleanPath !in knownMissingPaths)) {
                     routerManager.logMessage("رصد طلب ${event.kind.uppercase()} ${event.method} ${event.url} -> HTTP ${event.status}")
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        @JavascriptInterface
+        fun onTelemetryResponse(url: String?, body: String?) {
+            if (url.isNullOrBlank() || body.isNullOrBlank()) return
+            try {
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    val host = Uri.parse(url).host
+                    if (!RouterSecurityHelper.isTrustedLocalHost(host, currentHost)) return
+                }
+                val low = url.lowercase()
+                when {
+                    low.contains("getlanuserdevinfo") -> {
+                        val (found, devs, err) = HuaweiResponseParser.parseDevicesFromResponse(url, body)
+                        if (found && err == null) {
+                            lastDevicesTelemetryMs = System.currentTimeMillis()
+                            routerManager.applyConnectedDevicesExtraction(devs, true, null)
+                        }
+                    }
+                    low.contains("getwanlist") || low.contains("getdslinfo") -> {
+                        HuaweiResponseParser.parseGenericMetricsToJson(url, body)?.let { json ->
+                            routerManager.applyExtractedRouterJson(json.toString())
+                        }
+                    }
                 }
             } catch (_: Exception) {
             }
@@ -161,8 +215,10 @@ class HuaweiSessionEngine(
                 override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                     val clean = message?.trim().orEmpty()
                     if (clean.isNotEmpty()) {
-                        lastJsAlert = RouterSecurityHelper.sanitizeForLog(clean)
-                        routerManager.logMessage("رسالة من الراوتر (alert): $lastJsAlert")
+                        val safe = RouterSecurityHelper.sanitizeForLog(clean)
+                        lastJsAlert = safe
+                        alertSignalFlow.tryEmit(System.currentTimeMillis() to safe)
+                        routerManager.logMessage("رسالة من الراوتر (alert): $safe")
                     }
                     // Dismiss UI blocker AFTER capturing the real message so callers abort/report honestly
                     result?.confirm()
@@ -215,6 +271,7 @@ class HuaweiSessionEngine(
                     if (token != 0L) {
                         navWaiters.remove(token)?.complete(url)
                     }
+                    navCompletedFlow.tryEmit(System.currentTimeMillis() to url)
                 }
 
                 override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
@@ -361,9 +418,16 @@ class HuaweiSessionEngine(
      * Awaits a real captured mutating XHR/fetch response fired after [sinceTimestampMs],
      * OR aborts immediately if the router raises a JS alert/error message.
      */
+    /**
+     * Awaits completion of a real mutating router command via ANY genuine signal:
+     * 1. Captured XHR/fetch POST/PUT/DELETE/.cgi response, OR
+     * 2. Full HTML <form> navigation finishing after submit, OR
+     * 3. Router JS alert() error message.
+     * Avoids hanging for the full timeout on classic DN8245V-56 form submissions!
+     */
     private suspend fun awaitCommandResponse(
         sinceTimestampMs: Long,
-        timeoutMs: Long = 6_000
+        timeoutMs: Long = 5_500
     ): CapturedNetworkEvent? {
         fun matches(ev: CapturedNetworkEvent): Boolean {
             if (ev.timestampMs < sinceTimestampMs) return false
@@ -378,8 +442,23 @@ class HuaweiSessionEngine(
 
         // Fast-path check avoids missing ultra-fast LAN XHRs that finish before collecting starts
         routerManager.capturedNetworkEvents.value.lastOrNull(::matches)?.let { return it }
-        return withTimeoutOrNull(timeoutMs) {
-            networkEventFlow.firstOrNull(::matches)
+
+        val winner = CompletableDeferred<CapturedNetworkEvent?>()
+        val xhrJob = engineScope.launch {
+            networkEventFlow.firstOrNull(::matches)?.let { winner.complete(it) }
+        }
+        val navJob = engineScope.launch {
+            navCompletedFlow.firstOrNull { (ts, _) -> ts >= sinceTimestampMs }?.let { winner.complete(null) }
+        }
+        val alertJob = engineScope.launch {
+            alertSignalFlow.firstOrNull { (ts, _) -> ts >= sinceTimestampMs }?.let { winner.complete(null) }
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) { winner.await() }
+        } finally {
+            xhrJob.cancel()
+            navJob.cancel()
+            alertJob.cancel()
         }
     }
 
@@ -620,13 +699,27 @@ class HuaweiSessionEngine(
         }
         if (list.isNotEmpty()) {
             discoveredRoutes = list.distinctBy { it.first }
+            val interesting = discoveredRoutes
+                .map { it.first }
+                .filter { p ->
+                    val l = p.lowercase()
+                    l.contains("dsl") || l.contains("vdsl") || l.contains("wan") ||
+                        l.contains("deviceinfo") || l.contains("devinfo") ||
+                        l.contains("userdev") || l.contains("macfilter") || l.contains("reset")
+                }
+                .take(18)
             routerManager.logMessage("تم اكتشاف ${discoveredRoutes.size} مسار فعلي داخل قائمة الراوتر")
+            if (interesting.isNotEmpty()) {
+                routerManager.logMessage("مسارات الحالة والتحكم المكتشفة: ${interesting.joinToString(", ")}")
+            }
         }
     }
 
     /**
      * Strictly resolves candidate ASP paths for each section.
-     * NEVER falls through to `true` on unmatched paths (critical for REBOOT safety!).
+     * - Prioritizes cached working paths and skips confirmed HTTP 404 paths.
+     * - Excludes WlanAdvance from WIFI_24 / WIFI_5 (saves ~9s per sync).
+     * - NEVER falls through to `true` on unmatched paths (critical for REBOOT safety!).
      */
     internal fun resolveCandidatePaths(target: RouterPageTarget): List<String> {
         val dynamicMatches = discoveredRoutes
@@ -638,18 +731,30 @@ class HuaweiSessionEngine(
                     RouterPageTarget.MAC_FILTER ->
                         low.contains("wlanmacfilter") || low.contains("macfilter")
                     RouterPageTarget.WIFI_5 ->
-                        low.contains("5g") || low.contains("wlan5") || low.contains("wlanbasic") || low.contains("wlaninfo")
+                        (low.contains("wlanbasic") || low.contains("wlaninfo")) && !low.contains("wlanadv")
                     RouterPageTarget.WIFI_24 ->
-                        low.contains("2g") || low.contains("2.4") || low.contains("wlanbasic") || low.contains("wlaninfo")
+                        (low.contains("wlanbasic") || low.contains("wlaninfo")) && !low.contains("wlanadv")
                     RouterPageTarget.CONNECTED_DEVICES ->
-                        low.contains("userdev") || low.contains("lanuser") || low.contains("dhcp")
+                        low.contains("getlanuserdevinfo") || low.contains("userdev") || low.contains("lanuser")
                     RouterPageTarget.DEVICE_INFO ->
-                        low.contains("deviceinfo") || low.contains("devinfo") || low.contains("waninfo") || low.contains("dslinfo") || low.contains("ethinfo")
+                        low.contains("deviceinfo") || low.contains("devinfo") ||
+                            low.contains("getwanlist") || low.contains("waninfo") ||
+                            low.contains("dsl") || low.contains("vdsl") ||
+                            low.contains("ethinfo") || low.contains("lineinfo")
                     else -> false
                 }
             }
             .map { it.first }
-        return (dynamicMatches + target.candidatePaths).distinct()
+        val cached = workingTargetPaths[target]
+        val ordered = buildList {
+            if (cached != null) add(cached)
+            addAll(dynamicMatches)
+            addAll(target.candidatePaths)
+        }.distinct()
+        return ordered.filterNot { path ->
+            val clean = path.substringBefore("?")
+            clean in knownMissingPaths && target != RouterPageTarget.REBOOT
+        }
     }
 
     private suspend fun finishAuthenticated(
@@ -705,22 +810,36 @@ class HuaweiSessionEngine(
                 discoverMenuRoutesUnlocked()
             }
 
-            val devInfoPaths = resolveCandidatePaths(RouterPageTarget.DEVICE_INFO)
-            val deviceListPaths = resolveCandidatePaths(RouterPageTarget.CONNECTED_DEVICES)
-            val wifi24Paths = resolveCandidatePaths(RouterPageTarget.WIFI_24)
-            val wifi5Paths = resolveCandidatePaths(RouterPageTarget.WIFI_5)
-            val macPaths = resolveCandidatePaths(RouterPageTarget.MAC_FILTER)
+            val devInfoPaths = resolveCandidatePaths(RouterPageTarget.DEVICE_INFO).take(6)
+            val deviceListPaths = resolveCandidatePaths(RouterPageTarget.CONNECTED_DEVICES).take(3)
+            val wifi24Paths = resolveCandidatePaths(RouterPageTarget.WIFI_24).take(2)
+            val wifi5Paths = resolveCandidatePaths(RouterPageTarget.WIFI_5).take(2)
+            val macPaths = resolveCandidatePaths(RouterPageTarget.MAC_FILTER).take(2)
 
-            // Deduplicated union of all unique read URLs (loads each page ONCE!)
-            val uniqueFetchPaths = (devInfoPaths + deviceListPaths + wifi24Paths + wifi5Paths + macPaths).distinct()
+            // Trigger confirmed DN8245V-56 POST telemetry endpoints (captured via onTelemetryResponse)
+            val postEndpoints = listOf(
+                "/html/bbsp/common/GetLanUserDevInfo.asp",
+                "/html/bbsp/common/getwanlist.asp"
+            ).filterNot { it in knownMissingPaths }
+            val hasFreshDevices = routerManager.connectedDevices.value.isNotEmpty() &&
+                (System.currentTimeMillis() - lastDevicesTelemetryMs) < 10_000L
+            if (postEndpoints.isNotEmpty() && !hasFreshDevices) {
+                evalJs(HuaweiJsScripts.buildPostTelemetryScript(postEndpoints), timeoutMs = 3_000)
+            }
+
+            // Deduplicated, focused union of unique read URLs (skips confirmed 404s!)
+            val uniqueFetchPaths = (devInfoPaths + wifi24Paths + wifi5Paths + macPaths)
+                .distinct()
+                .filterNot { it.substringBefore("?") in knownMissingPaths }
+                .take(8)
             routerManager.logMessage("بدء جلب متوازي لـ ${uniqueFetchPaths.size} مسار فريد")
 
-            evalJs(HuaweiJsScripts.buildStartConcurrentFetchScript(uniqueFetchPaths), timeoutMs = 4_000)
+            evalJs(HuaweiJsScripts.buildStartConcurrentFetchScript(uniqueFetchPaths), timeoutMs = 3_500)
             var batchJson = JSONObject()
-            val batchDeadline = System.currentTimeMillis() + 9_000L
+            val batchDeadline = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < batchDeadline) {
-                delay(180)
-                val poll = parseJson(evalJs(HuaweiJsScripts.READ_CONCURRENT_FETCH_JS, timeoutMs = 3_000))
+                delay(150)
+                val poll = parseJson(evalJs(HuaweiJsScripts.READ_CONCURRENT_FETCH_JS, timeoutMs = 2_500))
                 if (!poll.optBoolean("pending", true)) {
                     batchJson = poll
                     break
@@ -728,10 +847,11 @@ class HuaweiSessionEngine(
             }
 
             val resultsArr: JSONArray? = batchJson.optJSONArray("results")
-            var gotDevices = false
+            var gotDevices = routerManager.connectedDevices.value.isNotEmpty()
             var gotMacFilter = false
-            var gotWifi24 = false
-            var gotWifi5 = false
+            var gotWifi24 = routerManager.liveWifiBands.value.any { it.bandLabel == "2.4GHz" && !it.ssid.isNullOrBlank() }
+            var gotWifi5 = routerManager.liveWifiBands.value.any { it.bandLabel == "5GHz" && !it.ssid.isNullOrBlank() }
+            var gotDslInfo = routerManager.liveRouterInfo.value.downstreamRateKbps != null
             var loginHits = 0
             var totalResponses = 0
 
@@ -742,6 +862,10 @@ class HuaweiSessionEngine(
                         val path = item.optString("path", "")
                         val status = item.optInt("status", -1)
                         val text = item.optString("text", "")
+                        if (status == 404 && path.startsWith("/")) {
+                            knownMissingPaths.add(path.substringBefore("?"))
+                            continue
+                        }
                         if (status == 200 && text.isNotBlank()) {
                             totalResponses++
                             if (HuaweiResponseParser.isLoginHtml(text)) {
@@ -751,13 +875,24 @@ class HuaweiSessionEngine(
                             if (path in devInfoPaths || path in wifi24Paths || path in wifi5Paths) {
                                 HuaweiResponseParser.parseGenericMetricsToJson(path, text)?.let { json ->
                                     routerManager.applyExtractedRouterJson(json.toString())
-                                    if (json.has("wifi24Ssid")) gotWifi24 = true
-                                    if (json.has("wifi5Ssid")) gotWifi5 = true
+                                    if (json.has("downRate") || json.has("snrDown")) {
+                                        gotDslInfo = true
+                                        workingTargetPaths[RouterPageTarget.DEVICE_INFO] = path
+                                    }
+                                    if (json.has("wifi24Ssid")) {
+                                        gotWifi24 = true
+                                        workingTargetPaths[RouterPageTarget.WIFI_24] = path
+                                    }
+                                    if (json.has("wifi5Ssid")) {
+                                        gotWifi5 = true
+                                        workingTargetPaths[RouterPageTarget.WIFI_5] = path
+                                    }
                                 }
                             }
                             if (path in deviceListPaths && !gotDevices) {
                                 val (found, devs, err) = HuaweiResponseParser.parseDevicesFromResponse(path, text)
-                                if (found && err == null) {
+                                if (found && err == null && devs.isNotEmpty()) {
+                                    lastDevicesTelemetryMs = System.currentTimeMillis()
                                     routerManager.applyConnectedDevicesExtraction(devs, true, null)
                                     gotDevices = true
                                 }
@@ -765,9 +900,9 @@ class HuaweiSessionEngine(
                             if (path in macPaths && !gotMacFilter) {
                                 val mfRaw = HuaweiResponseParser.parseMacFilterToJson(path, text)
                                 val mfObj = JSONObject(mfRaw)
-                                // Accept parsed parallel MAC filter only if enabled & mode or rules were cleanly read
                                 if (mfObj.optBoolean("pageFound", false) && !mfObj.isNull("enabled")) {
                                     routerManager.applyMacFilterExtraction(mfRaw)
+                                    workingTargetPaths[RouterPageTarget.MAC_FILTER] = path
                                     gotMacFilter = true
                                 }
                             }
@@ -782,8 +917,7 @@ class HuaweiSessionEngine(
                 return RouterCommandResult.SessionExpired()
             }
 
-            // Targeted DOM fallback ONLY for sections that genuinely need live JS rendering,
-            // strictly avoiding reloading any URL already visited in this pass.
+            // Targeted single-visit DOM fallback ONLY for sections that truly need live JS rendering
             if (!gotMacFilter) {
                 routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة صفحة حظر MAC الحقيقية...")
                 val res = visitMacFilterOnceUnlocked(base, visitedInPass)
@@ -794,7 +928,12 @@ class HuaweiSessionEngine(
                 }
                 gotMacFilter = res is RouterCommandResult.Success
             }
-            if (!gotDevices) {
+            if (!gotDslInfo) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة سرعة الخط ومعلومات DSL...")
+                val res = visitAndExtractOnceUnlocked(base, RouterPageTarget.DEVICE_INFO, visitedInPass)
+                gotDslInfo = res is RouterCommandResult.Success
+            }
+            if (!gotDevices && routerManager.connectedDevices.value.isEmpty()) {
                 routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة جدول الأجهزة المتصلة...")
                 val res = visitAndExtractOnceUnlocked(base, RouterPageTarget.CONNECTED_DEVICES, visitedInPass)
                 gotDevices = res is RouterCommandResult.Success
@@ -904,10 +1043,11 @@ class HuaweiSessionEngine(
             val parsed = parseJson(raw)
             if (parsed.optBoolean("pageFound", false)) {
                 val state = routerManager.applyMacFilterExtraction(raw)
-                return if (!state.isStale) {
-                    RouterCommandResult.Success("تم قراءة فلترة MAC: ${state.rules.size} قاعدة (${state.currentMode.labelAr})")
+                if (!state.isStale) {
+                    workingTargetPaths[RouterPageTarget.MAC_FILTER] = path
+                    return RouterCommandResult.Success("تم قراءة فلترة MAC: ${state.rules.size} قاعدة (${state.currentMode.labelAr})")
                 } else {
-                    RouterCommandResult.Failed(state.errorMessage ?: "تعذر قراءة قواعد MAC", RouterPageTarget.MAC_FILTER)
+                    return RouterCommandResult.Failed(state.errorMessage ?: "تعذر قراءة قواعد MAC", RouterPageTarget.MAC_FILTER)
                 }
             }
         }
@@ -925,13 +1065,13 @@ class HuaweiSessionEngine(
         target: RouterPageTarget,
         visitedInPass: MutableSet<String>
     ): RouterCommandResult {
-        val paths = resolveCandidatePaths(target)
+        val paths = resolveCandidatePaths(target).take(4)
         var extractedSomething = false
         var loginHitCount = 0
 
         for (path in paths) {
             if (!visitedInPass.add(path)) continue
-            val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 9_000, hintSelector = "table, form, input")
+            val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 8_000, hintSelector = "table, form, input")
             if (loaded == null) continue
 
             val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
@@ -940,20 +1080,44 @@ class HuaweiSessionEngine(
                 continue
             }
 
+            // If this is a device page that populates via XHR POST GetLanUserDevInfo.asp, wait briefly for telemetry
+            if (target == RouterPageTarget.CONNECTED_DEVICES && routerManager.connectedDevices.value.isEmpty()) {
+                val waitEnd = System.currentTimeMillis() + 2_200L
+                while (routerManager.connectedDevices.value.isEmpty() && System.currentTimeMillis() < waitEnd) {
+                    delay(200)
+                }
+                if (routerManager.connectedDevices.value.isNotEmpty()) {
+                    extractedSomething = true
+                    workingTargetPaths[target] = path
+                    break
+                }
+            }
+
             val raw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS)
             val obj = parseJson(raw)
             val fieldsFound = obj.optInt("extractedFieldsCount", 0)
             val pageFound = obj.optBoolean("pageFound", false)
-            routerManager.logMessage("فحص $path -> pageFound=$pageFound حقول=$fieldsFound صفوف=${obj.optInt("rowsScanned", 0)}")
+            val devArr = obj.optJSONArray("devices")
+            val devCountInPage = devArr?.length() ?: 0
+            routerManager.logMessage("فحص $path -> pageFound=$pageFound حقول=$fieldsFound أجهزة=$devCountInPage صفوف=${obj.optInt("rowsScanned", 0)}")
 
-            if (raw != null && (fieldsFound > 0 || (target == RouterPageTarget.CONNECTED_DEVICES && pageFound && obj.optBoolean("isDevicesPage", false)))) {
+            // Prevent empty wrapper pages (like userdevinfo1.asp with 0 parsed rows) from wiping real cached devices!
+            val safeToApply = raw != null && (
+                fieldsFound > 0 ||
+                    (target == RouterPageTarget.CONNECTED_DEVICES && pageFound && obj.optBoolean("isDevicesPage", false) && (devCountInPage > 0 || routerManager.connectedDevices.value.isEmpty()))
+                )
+            if (safeToApply) {
                 routerManager.applyExtractedRouterJson(raw)
                 extractedSomething = true
+                if (fieldsFound >= 3) {
+                    workingTargetPaths[target] = path
+                }
                 if (target != RouterPageTarget.DEVICE_INFO) break
+                if (obj.has("downRate") || obj.has("snrDown")) break
             }
         }
 
-        if (target == RouterPageTarget.CONNECTED_DEVICES && !extractedSomething) {
+        if (target == RouterPageTarget.CONNECTED_DEVICES && !extractedSomething && routerManager.connectedDevices.value.isEmpty()) {
             routerManager.markDevicesStale("تعذر قراءة قائمة الأجهزة المتصلة في هذا الإصدار")
         }
 
@@ -989,18 +1153,34 @@ class HuaweiSessionEngine(
                 val loadedPath = ensureOnMacFilterPageUnlocked(base)
                     ?: return@withLock failWith("تعذر فتح صفحة فلترة MAC داخل الراوتر.", RouterPageTarget.MAC_FILTER)
 
+                // On DN8245V-56, toggling Enable/Mode can trigger an immediate form reload that wipes typed MAC inputs.
+                // Ensure Enable=true & Blacklist mode FIRST before opening the New row and adding the MAC!
+                val currentState = routerManager.applyMacFilterExtraction(evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS))
+                val needEnable = currentState.enabled == false
+                val needMode = currentState.supportedModes.contains(MacFilterMode.BLACKLIST) &&
+                    currentState.currentMode != MacFilterMode.BLACKLIST
+                if (needEnable || needMode) {
+                    val preCfgMs = System.currentTimeMillis()
+                    val modeKey = if (needMode) "blacklist" else null
+                    val cfgRes = parseJson(evalJs(HuaweiJsScripts.buildSetMacFilterConfigScript(if (needEnable) true else null, modeKey)))
+                    if (cfgRes.optBoolean("submitted", false)) {
+                        awaitCommandResponse(preCfgMs, timeoutMs = 4_500)
+                        reloadAndReadMacFilterUnlocked("$base$loadedPath")
+                    }
+                }
+
                 val preActionMs = System.currentTimeMillis()
                 val addRes = parseJson(
-                    evalJs(HuaweiJsScripts.buildAddMacFilterScript(normMac, ensureEnabled = true, ensureBlacklistMode = true))
+                    evalJs(HuaweiJsScripts.buildAddMacFilterScript(normMac, ensureEnabled = false, ensureBlacklistMode = false))
                 )
                 if (!addRes.optBoolean("submitted", false)) {
                     val reason = addRes.optString("reason", "unknown")
                     return@withLock failWith(translateMacError(reason), RouterPageTarget.MAC_FILTER)
                 }
-                routerManager.logMessage("أُرسل أمر الحظر ($normMac) via ${addRes.optString("method")} input=${addRes.optString("inputId")} enabledSet=${addRes.optBoolean("enabledSet")} modeSet=${addRes.optBoolean("modeSet")}")
+                routerManager.logMessage("أُرسل أمر الحظر ($normMac) via ${addRes.optString("method")} input=${addRes.optString("inputId")}")
 
-                // Wait for real captured HTTP response or router error alert
-                val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
+                // Wait for real captured HTTP response, classic form navigation, OR router error alert
+                val captured = awaitCommandResponse(preActionMs, timeoutMs = 5_500)
                 val alertErr = lastJsAlert?.trim().orEmpty()
                 if (alertErr.isNotBlank()) {
                     return@withLock failWith("رفض الراوتر أمر الحظر: $alertErr", RouterPageTarget.MAC_FILTER)
@@ -1352,6 +1532,9 @@ class HuaweiSessionEngine(
         activeJob?.cancel()
         activeJob = null
         discoveredRoutes = emptyList()
+        knownMissingPaths.clear()
+        workingTargetPaths.clear()
+        lastDevicesTelemetryMs = 0L
         allowScopedConfirmDialog = false
         mainHandler.post {
             try {

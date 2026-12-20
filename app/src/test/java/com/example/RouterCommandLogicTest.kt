@@ -266,4 +266,58 @@ class RouterCommandLogicTest {
             manager.dispose()
         }
     }
+
+    @Test
+    fun `parseDevicesFromResponse supports json arrays and rejects empty wrapper pages`() {
+        val jsonPayload = """
+            [{"IpAddr":"192.168.1.20","MacAddr":"aa:bb:cc:11:22:99","HostName":"Galaxy-S24","Port":"SSID5"}]
+        """.trimIndent()
+        val (foundJson, devsJson, errJson) = HuaweiResponseParser.parseDevicesFromResponse(
+            "/html/bbsp/common/GetLanUserDevInfo.asp",
+            jsonPayload
+        )
+        assertTrue(foundJson)
+        assertNull(errJson)
+        assertEquals(1, devsJson.size)
+        assertEquals("Galaxy-S24", devsJson[0].name)
+        assertEquals("5GHz", devsJson[0].connectionType)
+        assertEquals("AA:BB:CC:11:22:99", devsJson[0].macAddress)
+
+        // A wrapper page like userdevinfo1.asp without a real table/constructor must NOT wipe cached devices
+        val wrapperHtml = "<html><body><table><tr><td>Loading...</td></tr></table></body></html>"
+        val (foundWrap, devsWrap, errWrap) = HuaweiResponseParser.parseDevicesFromResponse(
+            "/html/bbsp/userdevinfo/userdevinfo1.asp",
+            wrapperHtml
+        )
+        assertFalse(foundWrap)
+        assertTrue(devsWrap.isEmpty())
+        assertEquals("device_wrapper_without_list", errWrap)
+    }
+
+    @Test
+    fun `parseGenericMetricsToJson extracts VDSL2 download upload max SNR and attenuation`() {
+        val dslHtml = """
+            <script>
+              var DownstreamCurrRate = 30720;
+              var UpstreamCurrRate = 3072;
+              var DownstreamMaxRate = 65000;
+              var UpstreamMaxRate = 12000;
+              var DownstreamNoiseMargin = 14.5;
+              var UpstreamNoiseMargin = 11.2;
+              var DownstreamAttenuation = 8.4;
+              var UpstreamAttenuation = 5.1;
+              var LinkStatus = "Up";
+            </script>
+        """.trimIndent()
+        val json = HuaweiResponseParser.parseGenericMetricsToJson("/html/amp/dslinfo/dslinfo.asp", dslHtml)
+        assertEquals("30720 kbps", json?.getString("downRate"))
+        assertEquals("3072 kbps", json?.getString("upRate"))
+        assertEquals("65000 kbps", json?.getString("maxDown"))
+        assertEquals("12000 kbps", json?.getString("maxUp"))
+        assertEquals("14.5", json?.getString("snrDown"))
+        assertEquals("11.2", json?.getString("snrUp"))
+        assertEquals("8.4", json?.getString("attDown"))
+        assertEquals("5.1", json?.getString("attUp"))
+        assertEquals("Up", json?.getString("dslStatus"))
+    }
 }
