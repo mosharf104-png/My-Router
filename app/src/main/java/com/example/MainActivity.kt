@@ -72,9 +72,9 @@ class MainActivity : ComponentActivity() {
                                 initialBaseUrl = baseUrl,
                                 targetPage = target,
                                 onAuthenticatedFromConsole = {
-                                    if (authState !is RouterAuthState.Authenticated) {
+                                    if (routerManager.authState.value !is RouterAuthState.Authenticated) {
                                         val gw = routerManager.gatewayIp.value
-                                        val resolvedBase = baseUrl ?: "https://$gw"
+                                        val resolvedBase = routerManager.activeBaseUrl.value ?: baseUrl ?: "https://$gw"
                                         routerManager.setAuthState(
                                             RouterAuthState.Authenticated(
                                                 gatewayIp = gw,

@@ -4,11 +4,12 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
+import android.webkit.CookieManager
+import android.webkit.JsResult
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -69,8 +70,11 @@ fun RouterWebViewDialog(
     var currentUrl by remember { mutableStateOf(startBase) }
     var pageLoading by remember { mutableStateOf(true) }
     var loadProgress by remember { mutableIntStateOf(0) }
+    var canGoBack by remember { mutableStateOf(false) }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var pendingSslError by remember { mutableStateOf<SslErrorPrompt?>(null) }
+    var pendingJsAlert by remember { mutableStateOf<Pair<String, JsResult>?>(null) }
+    var pendingJsConfirm by remember { mutableStateOf<Pair<String, JsResult>?>(null) }
     var statusToast by remember { mutableStateOf<String?>(null) }
     var navigatedToTarget by remember { mutableStateOf(targetPage == RouterPageTarget.HOME) }
 
@@ -157,7 +161,7 @@ fun RouterWebViewDialog(
                 actions = {
                     IconButton(
                         onClick = { webViewInstance?.let { if (it.canGoBack()) it.goBack() } },
-                        enabled = webViewInstance?.canGoBack() == true
+                        enabled = canGoBack
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع")
                     }
@@ -244,11 +248,17 @@ fun RouterWebViewDialog(
                             settings.setGeolocationEnabled(false)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.javaScriptCanOpenWindowsAutomatically = false
                             settings.loadsImagesAutomatically = true
                             settings.loadWithOverviewMode = true
                             settings.useWideViewPort = true
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
+                            try {
+                                CookieManager.getInstance().setAcceptCookie(true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                            } catch (_: Exception) {
+                            }
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(
@@ -275,13 +285,17 @@ fun RouterWebViewDialog(
                                 ) {
                                     super.onPageStarted(view, url, favicon)
                                     pageLoading = true
+                                    canGoBack = view?.canGoBack() == true
                                     if (url != null) currentUrl = url
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     pageLoading = false
-                                    if (view == null) return
+                                    canGoBack = view?.canGoBack() == true
+                                    if (view == null || url.isNullOrBlank() || url.startsWith("chrome-error://") || url.startsWith("about:")) {
+                                        return
+                                    }
 
                                     // Detect if user completed manual login in the console
                                     view.evaluateJavascript(HuaweiJsScripts.DETECT_PAGE_STATE_JS) { raw ->
@@ -291,11 +305,22 @@ fun RouterWebViewDialog(
                                             } else raw ?: "{}"
                                             val obj = JSONObject(clean)
                                             if (obj.optString("status") == "authenticated") {
-                                                if (authState !is RouterAuthState.Authenticated) {
+                                                try {
+                                                    CookieManager.getInstance().flush()
+                                                } catch (_: Exception) {
+                                                }
+                                                val parsedOrigin = try {
+                                                    val u = Uri.parse(url)
+                                                    if (!u.scheme.isNullOrBlank() && !u.authority.isNullOrBlank()) {
+                                                        "${u.scheme}://${u.authority}"
+                                                    } else startBase
+                                                } catch (_: Exception) { startBase }
+
+                                                if (routerManager.authState.value !is RouterAuthState.Authenticated) {
                                                     routerManager.setAuthState(
                                                         RouterAuthState.Authenticated(
                                                             gatewayIp = gateway,
-                                                            baseUrl = startBase,
+                                                            baseUrl = parsedOrigin,
                                                             username = savedCreds.username.ifBlank { "admin" }
                                                         )
                                                     )
@@ -360,6 +385,28 @@ fun RouterWebViewDialog(
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     loadProgress = newProgress
                                     if (newProgress == 100) pageLoading = false
+                                }
+
+                                override fun onJsAlert(
+                                    view: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    if (result == null) return false
+                                    pendingJsAlert = Pair(message.orEmpty(), result)
+                                    return true
+                                }
+
+                                override fun onJsConfirm(
+                                    view: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    if (result == null) return false
+                                    pendingJsConfirm = Pair(message.orEmpty(), result)
+                                    return true
                                 }
                             }
 
@@ -431,6 +478,52 @@ fun RouterWebViewDialog(
                     pendingSslError = null
                 }) {
                     Text("إلغاء (آمن)")
+                }
+            }
+        )
+    }
+
+    pendingJsAlert?.let { (message, result) ->
+        AlertDialog(
+            onDismissRequest = {
+                result.confirm()
+                pendingJsAlert = null
+            },
+            title = { Text("تنبيه من الراوتر", fontWeight = FontWeight.Bold) },
+            text = { Text(message) },
+            confirmButton = {
+                Button(onClick = {
+                    result.confirm()
+                    pendingJsAlert = null
+                }) {
+                    Text("موافق")
+                }
+            }
+        )
+    }
+
+    pendingJsConfirm?.let { (message, result) ->
+        AlertDialog(
+            onDismissRequest = {
+                result.cancel()
+                pendingJsConfirm = null
+            },
+            title = { Text("تأكيد إجراء على الراوتر", fontWeight = FontWeight.Bold) },
+            text = { Text(message) },
+            confirmButton = {
+                Button(onClick = {
+                    result.confirm()
+                    pendingJsConfirm = null
+                }) {
+                    Text("تأكيد")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = {
+                    result.cancel()
+                    pendingJsConfirm = null
+                }) {
+                    Text("إلغاء")
                 }
             }
         )

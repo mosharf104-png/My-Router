@@ -2,68 +2,169 @@ package com.example.router
 
 /**
  * Same-origin JavaScript helpers for interacting with the Huawei DN8245V-56 (WE Egypt) web console.
+ * Supports main document and same-origin iframes/frames across firmware revisions.
  * All dynamic user inputs are always encoded with RouterSecurityHelper.quoteForJs(...).
  * No credentials are ever returned to or logged by these scripts.
  */
 object HuaweiJsScripts {
 
     /**
-     * Detects whether the currently loaded page is still a login screen, shows an auth error,
-     * or has entered the authenticated Huawei router dashboard.
+     * Detects whether the currently loaded page is still a login screen, shows an auth error or
+     * Captcha challenge, or has entered the authenticated Huawei router dashboard.
      */
     val DETECT_PAGE_STATE_JS: String = """
         (function() {
             try {
+                function gatherDocs(win, out, depth) {
+                    if (!win || depth > 3) return;
+                    try {
+                        var d = win.document;
+                        if (d && out.indexOf(d) < 0) out.push(d);
+                        var frames = d ? d.querySelectorAll('iframe, frame') : [];
+                        for (var i = 0; i < frames.length; i++) {
+                            try {
+                                if (frames[i].contentWindow) {
+                                    gatherDocs(frames[i].contentWindow, out, depth + 1);
+                                }
+                            } catch (_) {}
+                        }
+                    } catch (_) {}
+                }
+                function isVisible(el) {
+                    if (!el) return false;
+                    var style = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+                    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    var r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                }
+
+                var docs = [];
+                gatherDocs(window, docs, 0);
                 var url = (window.location.href || '').toLowerCase();
-                var text = (document.body ? (document.body.innerText || '') : '');
-                var passInputs = document.querySelectorAll('input[type="password"]');
+                var fullText = '';
                 var visiblePass = false;
-                for (var i = 0; i < passInputs.length; i++) {
-                    var el = passInputs[i];
-                    var style = window.getComputedStyle(el);
-                    if (style.display !== 'none' && style.visibility !== 'hidden' && el.offsetParent !== null) {
-                        visiblePass = true;
-                        break;
+                var hasCaptcha = false;
+                var hasLogoutOrNav = false;
+                var errText = '';
+                var hasFrames = document.querySelectorAll('iframe, frame').length > 0;
+
+                for (var di = 0; di < docs.length; di++) {
+                    var doc = docs[di];
+                    var t = doc.body ? (doc.body.innerText || '') : '';
+                    fullText += '\n' + t;
+
+                    var passInputs = doc.querySelectorAll('input[type="password"]');
+                    for (var i = 0; i < passInputs.length; i++) {
+                        if (isVisible(passInputs[i])) {
+                            visiblePass = true;
+                            break;
+                        }
+                    }
+
+                    var capEls = doc.querySelectorAll(
+                        'img[src*="captcha" i], img[src*="checkcode" i], img[src*="validatecode" i], ' +
+                        'img[id*="captcha" i], img[id*="checkcode" i], img[id*="imgcode" i], ' +
+                        'input[name*="captcha" i], input[name*="checkcode" i], input[id*="captcha" i], input[id*="Verification" i]'
+                    );
+                    for (var ci = 0; ci < capEls.length; ci++) {
+                        if (isVisible(capEls[ci])) {
+                            hasCaptcha = true;
+                            break;
+                        }
+                    }
+
+                    if (!errText) {
+                        var errNodes = doc.querySelectorAll(
+                            '#errnote, #err_info, #errormessage, #errtip, #ErrorMsg, #logincheck, ' +
+                            '.error_msg, .login-error, #div_err, #error_msg, #ErrText, #tip_info'
+                        );
+                        for (var ei = 0; ei < errNodes.length; ei++) {
+                            if (isVisible(errNodes[ei])) {
+                                var candidate = (errNodes[ei].innerText || '').replace(/\s+/g, ' ').trim();
+                                if (candidate.length >= 3) {
+                                    errText = candidate;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    var navHit = doc.querySelector(
+                        '#headerLogout, #logout, #btnLogout, #Logout, a[href*="logout" i], ' +
+                        'iframe[src*="wlaninfo" i], iframe[src*="deviceinfo" i], iframe[src*="main" i], ' +
+                        'iframe[id="menuIframe"], iframe[name="menuIframe"], frame[name="mainFrame"], ' +
+                        '#menu_top, #SecondMenuInfo, #headerTab'
+                    );
+                    if (navHit) hasLogoutOrNav = true;
+                }
+
+                var lower = fullText.toLowerCase();
+                if (!errText) {
+                    var errKeywords = [
+                        'incorrect', 'invalid', 'password error', 'wrong', 'failed',
+                        'locked', 'lock time', 'too many', 'already logged', 'maximum number',
+                        'exceeded', 'try again', 'خطأ', 'غير صحيح', 'تم حظر', 'محاولات', 'مسجل الدخول'
+                    ];
+                    var lines = fullText.split(/\r?\n/);
+                    for (var li = 0; li < lines.length; li++) {
+                        var rawLine = (lines[li] || '').trim();
+                        if (rawLine.length < 4 || rawLine.length > 160) continue;
+                        var ll = rawLine.toLowerCase();
+                        var matched = false;
+                        for (var ki = 0; ki < errKeywords.length; ki++) {
+                            if (ll.indexOf(errKeywords[ki]) >= 0) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (matched) {
+                            errText = rawLine;
+                            break;
+                        }
                     }
                 }
-                var lower = text.toLowerCase();
-                var errEl = document.querySelector('#errnote, #err_info, #logincheck, .error_msg, #div_err, #error_msg');
-                var errText = errEl ? (errEl.innerText || '').trim() : '';
-                if (!errText && (lower.indexOf('incorrect') >= 0 || lower.indexOf('invalid') >= 0 ||
-                    lower.indexOf('password error') >= 0 || lower.indexOf('wrong') >= 0 ||
-                    lower.indexOf('failed') >= 0 || lower.indexOf('lock') >= 0 ||
-                    text.indexOf('خطأ') >= 0 || text.indexOf('غير صحيح') >= 0)) {
-                    errText = text.split('\n').filter(function(line) {
-                        var l = line.toLowerCase();
-                        return l.indexOf('incorrect') >= 0 || l.indexOf('invalid') >= 0 ||
-                               l.indexOf('error') >= 0 || l.indexOf('wrong') >= 0 ||
-                               l.indexOf('lock') >= 0 || line.indexOf('خطأ') >= 0 ||
-                               line.indexOf('غير صحيح') >= 0;
-                    }).slice(0, 1).join('');
-                }
-                var isLoginUrl = url.indexOf('login') >= 0 || url.indexOf('index.asp') >= 0 || url.endsWith('/');
-                var hasFrames = (document.querySelectorAll('iframe, frame').length > 0);
-                var hasMenu = (lower.indexOf('logout') >= 0 || lower.indexOf('wlan') >= 0 ||
-                               lower.indexOf('device info') >= 0 || lower.indexOf('system tools') >= 0 ||
-                               lower.indexOf('advanced') >= 0 || lower.indexOf('home page') >= 0 ||
-                               text.indexOf('تسجيل الخروج') >= 0);
+
+                var hasStrongMenuText = (
+                    lower.indexOf('logout') >= 0 ||
+                    lower.indexOf('log out') >= 0 ||
+                    lower.indexOf('sign out') >= 0 ||
+                    lower.indexOf('device info') >= 0 ||
+                    lower.indexOf('system tools') >= 0 ||
+                    lower.indexOf('wan info') >= 0 ||
+                    lower.indexOf('wlan info') >= 0 ||
+                    lower.indexOf('status overview') >= 0 ||
+                    lower.indexOf('user device info') >= 0 ||
+                    fullText.indexOf('تسجيل الخروج') >= 0 ||
+                    fullText.indexOf('حالة الجهاز') >= 0 ||
+                    fullText.indexOf('معلومات الجهاز') >= 0
+                );
+
+                var isLoginUrl = url.indexOf('login') >= 0;
+                var isDashboardUrl = (
+                    url.indexOf('index.asp') >= 0 && !visiblePass
+                ) || url.indexOf('main.asp') >= 0 || url.indexOf('deviceinfo') >= 0 ||
+                    url.indexOf('wlaninfo') >= 0 || url.indexOf('userdevinfo') >= 0;
+
                 var status = 'unknown';
-                if (hasMenu && !visiblePass) {
+                if (!visiblePass && (hasLogoutOrNav || hasStrongMenuText || isDashboardUrl)) {
                     status = 'authenticated';
                 } else if (visiblePass) {
                     status = 'login';
-                } else if (hasFrames && url.indexOf('login') < 0) {
+                } else if (hasFrames && !isLoginUrl && docs.length > 1) {
                     status = 'authenticated';
                 } else if (isLoginUrl) {
                     status = 'login';
                 }
+
                 return JSON.stringify({
                     status: status,
                     url: window.location.href || '',
-                    errorText: errText.substring(0, 200),
+                    errorText: errText.substring(0, 220),
                     title: document.title || '',
                     hasPasswordField: visiblePass,
-                    hasMenu: hasMenu
+                    hasCaptcha: hasCaptcha,
+                    hasMenu: hasLogoutOrNav || hasStrongMenuText,
+                    docsCount: docs.length
                 });
             } catch (e) {
                 return JSON.stringify({ status: 'error', errorText: String(e) });
@@ -72,7 +173,8 @@ object HuaweiJsScripts {
     """.trimIndent()
 
     /**
-     * Safely fills and optionally submits the Huawei DN8245V-56 login form using JSON-quoted credentials.
+     * Safely fills and optionally submits the Huawei DN8245V-56 login form across main document
+     * and same-origin iframes using JSON-quoted credentials. Never returns credential values.
      */
     fun buildLoginScript(username: String, password: String, autoSubmit: Boolean): String {
         val safeUser = RouterSecurityHelper.quoteForJs(username)
@@ -80,42 +182,178 @@ object HuaweiJsScripts {
         return """
             (function() {
                 try {
-                    function setVal(el, val) {
+                    function gatherWins(win, out, depth) {
+                        if (!win || depth > 3) return;
+                        try {
+                            if (win.document && out.indexOf(win) < 0) out.push(win);
+                            var frames = win.document ? win.document.querySelectorAll('iframe, frame') : [];
+                            for (var i = 0; i < frames.length; i++) {
+                                try {
+                                    if (frames[i].contentWindow) gatherWins(frames[i].contentWindow, out, depth + 1);
+                                } catch (_) {}
+                            }
+                        } catch (_) {}
+                    }
+                    function isVisible(el, win) {
+                        if (!el) return false;
+                        var style = win.getComputedStyle(el);
+                        if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                        var r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }
+                    function pickVisible(doc, win, selectors) {
+                        for (var s = 0; s < selectors.length; s++) {
+                            var list = doc.querySelectorAll(selectors[s]);
+                            for (var i = 0; i < list.length; i++) {
+                                if (isVisible(list[i], win) && !list[i].disabled) return list[i];
+                            }
+                        }
+                        return null;
+                    }
+                    function setVal(el, win, val) {
                         el.focus();
-                        var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                        var setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value');
                         if (setter && setter.set) {
                             setter.set.call(el, val);
                         } else {
                             el.value = val;
                         }
-                        el.dispatchEvent(new Event('input', { bubbles: true }));
-                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new win.Event('input', { bubbles: true }));
+                        el.dispatchEvent(new win.Event('change', { bubbles: true }));
+                        el.dispatchEvent(new win.Event('blur', { bubbles: true }));
                     }
-                    var userEl = document.querySelector('#txt_Username, #username, input[name="Username"], input[name="username"], input[name="UserName"], input[type="text"]');
-                    var passEl = document.querySelector('#txt_Password, #password, input[name="Password"], input[name="password"], input[type="password"]');
-                    if (!userEl || !passEl) {
-                        return JSON.stringify({ filled: false, submitted: false, reason: 'no_inputs' });
+
+                    var wins = [];
+                    gatherWins(window, wins, 0);
+                    var targetWin = null;
+                    var userEl = null;
+                    var passEl = null;
+                    var hasCaptcha = false;
+
+                    var userSelectors = [
+                        '#txt_Username', '#txt_username', '#user_name', '#UserName', '#username',
+                        '#pc-login-user', '#Frm_Username', '#login_username',
+                        'input[name="Username"]', 'input[name="username"]', 'input[name="UserName"]',
+                        'input[name*="user" i]', 'input[id*="user" i]',
+                        'input[type="text"]', 'input[type="email"]'
+                    ];
+                    var passSelectors = [
+                        '#txt_Password', '#txt_password', '#Password', '#password',
+                        '#pc-login-password', '#Frm_Password', '#login_password',
+                        'input[name="Password"]', 'input[name="password"]',
+                        'input[type="password"]'
+                    ];
+
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var w = wins[wi];
+                        var d = w.document;
+                        var p = pickVisible(d, w, passSelectors);
+                        if (p) {
+                            var u = pickVisible(d, w, userSelectors);
+                            if (u) {
+                                targetWin = w;
+                                userEl = u;
+                                passEl = p;
+                                var caps = d.querySelectorAll(
+                                    'img[src*="captcha" i], img[src*="checkcode" i], img[src*="validatecode" i], ' +
+                                    'input[name*="captcha" i], input[name*="checkcode" i], input[id*="captcha" i]'
+                                );
+                                for (var c = 0; c < caps.length; c++) {
+                                    if (isVisible(caps[c], w)) { hasCaptcha = true; break; }
+                                }
+                                break;
+                            }
+                        }
                     }
-                    setVal(userEl, $safeUser);
-                    setVal(passEl, $safePass);
+
+                    if (!userEl || !passEl || !targetWin) {
+                        return JSON.stringify({
+                            filled: false,
+                            submitted: false,
+                            reason: 'no_visible_inputs',
+                            winsCount: wins.length,
+                            title: document.title || ''
+                        });
+                    }
+
+                    if (hasCaptcha) {
+                        setVal(userEl, targetWin, $safeUser);
+                        setVal(passEl, targetWin, $safePass);
+                        return JSON.stringify({
+                            filled: true,
+                            submitted: false,
+                            hasCaptcha: true,
+                            reason: 'captcha_detected'
+                        });
+                    }
+
+                    setVal(userEl, targetWin, $safeUser);
+                    setVal(passEl, targetWin, $safePass);
+
                     var submitted = false;
+                    var method = 'none';
                     if ($autoSubmit) {
-                        var btn = document.querySelector('#button, #loginbutton, #btn_login, #btnLogin, button[type="submit"], input[type="submit"], button.login, .login-btn');
+                        var d2 = targetWin.document;
+                        var btnSelectors = [
+                            '#loginbutton', '#button', '#btn_login', '#btnLogin', '#btn_Login',
+                            '#pc-login-btn', '#LoginId', '#loginBtn',
+                            'button[type="submit"]', 'input[type="submit"]',
+                            'input[type="button"][onclick*="login" i]',
+                            'input[type="button"][onclick*="submit" i]',
+                            'button.login', '.login-btn', '#submit'
+                        ];
+                        var btn = pickVisible(d2, targetWin, btnSelectors);
+
+                        if (!btn) {
+                            var candidates = d2.querySelectorAll('button, input[type="button"], a, div[onclick], span[onclick]');
+                            var btnWords = ['log in', 'login', 'sign in', 'تسجيل الدخول', 'دخول'];
+                            for (var bi = 0; bi < candidates.length; bi++) {
+                                var cand = candidates[bi];
+                                if (!isVisible(cand, targetWin)) continue;
+                                var label = ((cand.innerText || cand.value || '')).toLowerCase().trim();
+                                if (label.length > 0 && label.length <= 24) {
+                                    for (var bw = 0; bw < btnWords.length; bw++) {
+                                        if (label === btnWords[bw] || label.indexOf(btnWords[bw]) >= 0) {
+                                            btn = cand;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (btn) break;
+                            }
+                        }
+
                         if (btn) {
                             btn.click();
                             submitted = true;
-                        } else if (typeof window.SubmitForm === 'function') {
-                            window.SubmitForm();
+                            method = 'click:' + (btn.id || btn.tagName);
+                        } else if (typeof targetWin.LoginSubmit === 'function') {
+                            targetWin.LoginSubmit('loginbutton');
                             submitted = true;
-                        } else if (typeof window.LoginSubmit === 'function') {
-                            window.LoginSubmit('loginbutton');
+                            method = 'LoginSubmit';
+                        } else if (typeof targetWin.SubmitForm === 'function') {
+                            targetWin.SubmitForm();
                             submitted = true;
+                            method = 'SubmitForm';
                         } else if (passEl.form) {
                             passEl.form.submit();
                             submitted = true;
+                            method = 'form.submit';
+                        } else {
+                            var enterEvt = new targetWin.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true });
+                            passEl.dispatchEvent(enterEvt);
+                            submitted = true;
+                            method = 'enterKey';
                         }
                     }
-                    return JSON.stringify({ filled: true, submitted: submitted });
+
+                    return JSON.stringify({
+                        filled: true,
+                        submitted: submitted,
+                        hasCaptcha: false,
+                        method: method,
+                        title: document.title || ''
+                    });
                 } catch (e) {
                     return JSON.stringify({ filled: false, submitted: false, reason: String(e) });
                 }
@@ -147,14 +385,10 @@ object HuaweiJsScripts {
                 }
                 var docs = [];
                 gatherDocs(window, docs, 0);
-                var fullText = '';
                 var tables = [];
                 var inputs = [];
                 for (var i = 0; i < docs.length; i++) {
                     var doc = docs[i];
-                    if (doc.body && doc.body.innerText) {
-                        fullText += '\n' + doc.body.innerText;
-                    }
                     var tRows = doc.querySelectorAll('tr');
                     for (var r = 0; r < tRows.length; r++) {
                         var cells = tRows[r].querySelectorAll('th, td');
@@ -272,24 +506,41 @@ object HuaweiJsScripts {
     """.trimIndent()
 
     /**
-     * Tries to click a matching navigation link/menu item inside the live Huawei interface,
-     * falling back to reporting false so Android can load a candidate URL path if needed.
+     * Tries to click a matching navigation link/menu item inside the live Huawei interface
+     * (including same-origin iframes/frames), falling back to reporting not_found.
      */
     fun buildNavigateMenuScript(keywords: List<String>): String {
         val jsArray = keywords.joinToString(",") { RouterSecurityHelper.quoteForJs(it.lowercase()) }
         return """
             (function() {
                 try {
+                    function gatherDocs(win, out, depth) {
+                        if (!win || depth > 3) return;
+                        try {
+                            var d = win.document;
+                            if (d && out.indexOf(d) < 0) out.push(d);
+                            var frames = d ? d.querySelectorAll('iframe, frame') : [];
+                            for (var i = 0; i < frames.length; i++) {
+                                try {
+                                    if (frames[i].contentWindow) gatherDocs(frames[i].contentWindow, out, depth + 1);
+                                } catch (_) {}
+                            }
+                        } catch (_) {}
+                    }
                     var kws = [$jsArray];
-                    var els = document.querySelectorAll('a, li, button, div[onclick], span[onclick]');
+                    var docs = [];
+                    gatherDocs(window, docs, 0);
                     for (var k = 0; k < kws.length; k++) {
-                        for (var i = 0; i < els.length; i++) {
-                            var txt = (els[i].innerText || '').toLowerCase().trim();
-                            var id = (els[i].id || '').toLowerCase();
-                            var href = (els[i].getAttribute('href') || '').toLowerCase();
-                            if (txt.length > 0 && txt.length < 40 && (txt.indexOf(kws[k]) >= 0 || id.indexOf(kws[k]) >= 0 || href.indexOf(kws[k]) >= 0)) {
-                                els[i].click();
-                                return 'clicked:' + kws[k];
+                        for (var di = 0; di < docs.length; di++) {
+                            var els = docs[di].querySelectorAll('a, li, button, div[onclick], span[onclick]');
+                            for (var i = 0; i < els.length; i++) {
+                                var txt = (els[i].innerText || '').toLowerCase().trim();
+                                var id = (els[i].id || '').toLowerCase();
+                                var href = (els[i].getAttribute('href') || '').toLowerCase();
+                                if (txt.length > 0 && txt.length < 40 && (txt.indexOf(kws[k]) >= 0 || id.indexOf(kws[k]) >= 0 || href.indexOf(kws[k]) >= 0)) {
+                                    els[i].click();
+                                    return 'clicked:' + kws[k];
+                                }
                             }
                         }
                     }

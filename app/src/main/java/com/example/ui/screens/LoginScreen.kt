@@ -8,11 +8,12 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.provider.Settings
+import android.webkit.CookieManager
+import android.webkit.JsResult
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -37,7 +38,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.router.HuaweiJsScripts
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
@@ -98,6 +99,8 @@ fun LoginScreen(
     var submittedOnce by remember { mutableStateOf(false) }
     var isConnecting by remember { mutableStateOf(false) }
     var attemptNonce by remember { mutableIntStateOf(0) }
+    var lastJsAlert by remember { mutableStateOf<String?>(null) }
+    var submitPollingStarted by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -184,100 +187,180 @@ fun LoginScreen(
         }
     }
 
-    // Helper: inspect the current WebView page after submit/load
+    fun parseJsonObj(raw: String?): JSONObject {
+        if (raw.isNullOrBlank() || raw == "null") return JSONObject()
+        return try {
+            val text = if (raw.startsWith("\"")) {
+                JSONTokener(raw).nextValue()?.toString() ?: "{}"
+            } else raw
+            JSONObject(text)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    fun resolveOrigin(url: String?, fallbackBase: String): String {
+        return try {
+            val uri = Uri.parse(url ?: return fallbackBase)
+            val scheme = uri.scheme?.lowercase()
+            val authority = uri.authority
+            if ((scheme == "http" || scheme == "https") && !authority.isNullOrBlank()) {
+                "$scheme://$authority"
+            } else fallbackBase
+        } catch (_: Exception) {
+            fallbackBase
+        }
+    }
+
+    fun completeAuthentication(wv: WebView, host: String, resolvedBase: String) {
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Exception) {
+        }
+        routerManager.logMessage("تم التحقق من نجاح تسجيل الدخول للراوتر ($resolvedBase)")
+        if (rememberCredentials) {
+            routerManager.saveCredentials(host, usernameInput, passwordInput)
+            hasSavedCreds = true
+        }
+        wv.evaluateJavascript(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS) { dataRaw ->
+            routerManager.applyExtractedRouterJson(dataRaw)
+            isConnecting = false
+            submitPollingStarted = false
+            loginAttemptUrl = null
+            routerManager.setAuthState(
+                RouterAuthState.Authenticated(
+                    gatewayIp = host,
+                    baseUrl = resolvedBase,
+                    username = usernameInput.trim()
+                )
+            )
+            onAuthenticated()
+        }
+    }
+
+    fun stopWithLoginError(message: String) {
+        isConnecting = false
+        submitPollingStarted = false
+        loginAttemptUrl = null
+        routerManager.setAuthState(RouterAuthState.Error(message))
+    }
+
+    // Helper: inspect the current WebView page after load or poll
     fun inspectAuthPage(wv: WebView, host: String, baseUrl: String) {
+        if (!isConnecting) return
         wv.evaluateJavascript(HuaweiJsScripts.DETECT_PAGE_STATE_JS) { raw ->
-            if (!isConnecting && authState !is RouterAuthState.SubmittingCredentials && authState !is RouterAuthState.LoadingLoginPage) {
-                return@evaluateJavascript
-            }
+            if (!isConnecting) return@evaluateJavascript
             try {
-                val jsonText = if (raw != null && raw.startsWith("\"")) {
-                    JSONTokener(raw).nextValue()?.toString() ?: "{}"
-                } else {
-                    raw ?: "{}"
-                }
-                val obj = JSONObject(jsonText)
+                val obj = parseJsonObj(raw)
                 val status = obj.optString("status", "unknown")
                 val errText = obj.optString("errorText", "").trim()
+                val hasCaptcha = obj.optBoolean("hasCaptcha", false)
+                val pageUrl = obj.optString("url", "")
+                val pageTitle = obj.optString("title", "").trim()
+                val origin = resolveOrigin(pageUrl.ifBlank { null }, baseUrl)
+                val alertMsg = lastJsAlert?.trim().orEmpty()
 
                 when {
                     status == "authenticated" -> {
-                        routerManager.logMessage("تم التحقق من نجاح تسجيل الدخول للراوتر ($host)")
-                        if (rememberCredentials) {
-                            routerManager.saveCredentials(host, usernameInput, passwordInput)
-                            hasSavedCreds = true
-                        }
-                        // Extract initial real data before entering dashboard
-                        wv.evaluateJavascript(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS) { dataRaw ->
-                            routerManager.applyExtractedRouterJson(dataRaw)
-                            isConnecting = false
-                            loginAttemptUrl = null
-                            routerManager.setAuthState(
-                                RouterAuthState.Authenticated(
-                                    gatewayIp = host,
-                                    baseUrl = baseUrl,
-                                    username = usernameInput.trim()
-                                )
-                            )
-                            onAuthenticated()
-                        }
+                        completeAuthentication(wv, host, origin)
+                    }
+
+                    alertMsg.isNotBlank() && submittedOnce -> {
+                        routerManager.logMessage("رسالة تنبيه من الراوتر: $alertMsg")
+                        stopWithLoginError("رسالة من الراوتر: $alertMsg")
+                    }
+
+                    hasCaptcha -> {
+                        routerManager.logMessage("تم اكتشاف رمز تحقق (Captcha) في صفحة دخول الراوتر")
+                        stopWithLoginError("صفحة الراوتر تعرض رمز تحقق (Captcha). اضغط «فتح صفحة الراوتر مباشرة» لإدخال الرمز يدويًا.")
                     }
 
                     submittedOnce && errText.isNotBlank() -> {
-                        isConnecting = false
-                        loginAttemptUrl = null
                         routerManager.logMessage("رفض الراوتر بيانات الدخول: $errText")
-                        routerManager.setAuthState(
-                            RouterAuthState.Error("فشل تسجيل الدخول: $errText")
-                        )
+                        stopWithLoginError("فشل تسجيل الدخول: $errText")
                     }
 
                     status == "login" && !submittedOnce -> {
                         submittedOnce = true
                         routerManager.setAuthState(RouterAuthState.SubmittingCredentials(host))
-                        routerManager.logMessage("تم اكتشاف صفحة دخول الراوتر، جارِ إرسال البيانات بأمان...")
+                        routerManager.logMessage("تم اكتشاف صفحة دخول الراوتر (${pageTitle.ifBlank { origin }})، جارِ الإرسال بأمان...")
                         val js = HuaweiJsScripts.buildLoginScript(usernameInput.trim(), passwordInput, autoSubmit = true)
                         wv.evaluateJavascript(js) { submitRaw ->
-                            routerManager.logMessage("نتيجة ملء وإرسال نموذج الدخول: ${submitRaw ?: "ok"}")
-                            // Poll briefly after submit for JS-driven redirect/login response
-                            coroutineScope.launch {
-                                delay(2500)
-                                if (isConnecting) inspectAuthPage(wv, host, baseUrl)
-                                delay(3500)
-                                if (isConnecting) {
-                                    wv.evaluateJavascript(HuaweiJsScripts.DETECT_PAGE_STATE_JS) { secondRaw ->
-                                        val clean2 = try {
-                                            if (secondRaw != null && secondRaw.startsWith("\"")) {
-                                                JSONTokener(secondRaw).nextValue()?.toString() ?: "{}"
-                                            } else secondRaw ?: "{}"
-                                        } catch (_: Exception) { "{}" }
-                                        val o2 = try { JSONObject(clean2) } catch (_: Exception) { JSONObject() }
-                                        val st2 = o2.optString("status", "unknown")
-                                        val er2 = o2.optString("errorText", "").trim()
-                                        if (st2 == "authenticated") {
-                                            inspectAuthPage(wv, host, baseUrl)
-                                        } else if (isConnecting) {
-                                            isConnecting = false
-                                            loginAttemptUrl = null
-                                            val msg = if (er2.isNotBlank()) {
-                                                "فشل تسجيل الدخول: $er2"
-                                            } else {
-                                                "لم يؤكد الراوتر تسجيل الدخول. تحقق من اسم المستخدم وكلمة المرور المطبوعة خلف الراوتر، أو استخدم زر فتح صفحة الراوتر يدويًا."
-                                            }
-                                            routerManager.setAuthState(RouterAuthState.Error(msg))
+                            val sr = parseJsonObj(submitRaw)
+                            val filled = sr.optBoolean("filled", false)
+                            val submitted = sr.optBoolean("submitted", false)
+                            val capFromSubmit = sr.optBoolean("hasCaptcha", false)
+                            val reason = sr.optString("reason", "")
+                            val method = sr.optString("method", "")
+                            routerManager.logMessage("نتيجة الإرسال: filled=$filled submitted=$submitted method=$method reason=$reason")
+
+                            if (capFromSubmit) {
+                                stopWithLoginError("صفحة الراوتر تعرض رمز تحقق (Captcha). اضغط «فتح صفحة الراوتر مباشرة» لإدخال الرمز يدويًا.")
+                                return@evaluateJavascript
+                            }
+                            if (!filled) {
+                                stopWithLoginError("تعذر العثور على حقول تسجيل الدخول في صفحة الراوتر (${pageTitle.ifBlank { reason }}). اضغط «فتح صفحة الراوتر مباشرة» لتسجيل الدخول يدويًا.")
+                                return@evaluateJavascript
+                            }
+                            if (!submitted) {
+                                stopWithLoginError("تم ملء البيانات ولكن تعذر الضغط على زر الدخول تلقائيًا. اضغط «فتح صفحة الراوتر مباشرة».")
+                                return@evaluateJavascript
+                            }
+
+                            if (!submitPollingStarted) {
+                                submitPollingStarted = true
+                                val currentNonce = attemptNonce
+                                coroutineScope.launch {
+                                    // Poll cleanly up to ~10 seconds without aborting on intermediate redirects
+                                    var finalized = false
+                                    for (attempt in 1..8) {
+                                        delay(1250)
+                                        if (!isConnecting || attemptNonce != currentNonce) {
+                                            finalized = true
+                                            break
                                         }
+                                        val alertNow = lastJsAlert?.trim().orEmpty()
+                                        if (alertNow.isNotBlank()) {
+                                            routerManager.logMessage("رسالة تنبيه من الراوتر: $alertNow")
+                                            stopWithLoginError("رسالة من الراوتر: $alertNow")
+                                            finalized = true
+                                            break
+                                        }
+                                        wv.evaluateJavascript(HuaweiJsScripts.DETECT_PAGE_STATE_JS) { pollRaw ->
+                                            if (!isConnecting || attemptNonce != currentNonce) return@evaluateJavascript
+                                            val po = parseJsonObj(pollRaw)
+                                            val pst = po.optString("status", "unknown")
+                                            val per = po.optString("errorText", "").trim()
+                                            val pcap = po.optBoolean("hasCaptcha", false)
+                                            val purl = po.optString("url", "")
+                                            when {
+                                                pst == "authenticated" -> {
+                                                    completeAuthentication(wv, host, resolveOrigin(purl.ifBlank { null }, baseUrl))
+                                                }
+                                                pcap -> {
+                                                    stopWithLoginError("صفحة الراوتر تعرض رمز تحقق (Captcha). اضغط «فتح صفحة الراوتر مباشرة» لإدخال الرمز يدويًا.")
+                                                }
+                                                per.isNotBlank() -> {
+                                                    routerManager.logMessage("رسالة خطأ من الراوتر: $per")
+                                                    stopWithLoginError("فشل تسجيل الدخول: $per")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (!finalized && isConnecting && attemptNonce == currentNonce) {
+                                        val suffix = if (pageTitle.isNotBlank()) " [$pageTitle]" else ""
+                                        stopWithLoginError(
+                                            "لم يؤكد الراوتر تسجيل الدخول بعد الإرسال. تحقق من صحة اسم المستخدم وكلمة المرور خلف الراوتر، أو اضغط «فتح صفحة الراوتر مباشرة» لإكمال الدخول.$suffix"
+                                        )
                                     }
                                 }
                             }
                         }
                     }
 
-                    submittedOnce && status == "login" -> {
-                        isConnecting = false
-                        loginAttemptUrl = null
-                        routerManager.setAuthState(
-                            RouterAuthState.Error("بيانات الدخول غير صحيحة أو أن صفحة الراوتر تتطلب رمز تحقق (Captcha). جرّب فتح صفحة الراوتر يدويًا.")
-                        )
+                    // Do NOT abort immediately on onPageFinished while submit polling is running!
+                    submittedOnce && submitPollingStarted -> {
+                        // Grace period managed by polling loop above
                     }
                 }
             } catch (e: Exception) {
@@ -310,6 +393,8 @@ fun LoginScreen(
 
         routerManager.updateGatewayIp(host)
         submittedOnce = false
+        submitPollingStarted = false
+        lastJsAlert = null
         triedHttpFallback = forceHttp
         isConnecting = true
         attemptNonce++
@@ -928,9 +1013,43 @@ fun LoginScreen(
                                 settings.setGeolocationEnabled(false)
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
-                                settings.loadsImagesAutomatically = false
+                                settings.javaScriptCanOpenWindowsAutomatically = false
+                                settings.loadsImagesAutomatically = true
+                                try {
+                                    CookieManager.getInstance().setAcceptCookie(true)
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                                } catch (_: Exception) {
+                                }
 
-                                webChromeClient = WebChromeClient()
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onJsAlert(
+                                        view: WebView?,
+                                        url: String?,
+                                        message: String?,
+                                        result: JsResult?
+                                    ): Boolean {
+                                        if (!message.isNullOrBlank()) {
+                                            lastJsAlert = message.trim()
+                                            routerManager.logMessage("تنبيه JS من الراوتر: ${message.trim()}")
+                                        }
+                                        result?.confirm()
+                                        return true
+                                    }
+
+                                    override fun onJsConfirm(
+                                        view: WebView?,
+                                        url: String?,
+                                        message: String?,
+                                        result: JsResult?
+                                    ): Boolean {
+                                        if (!message.isNullOrBlank()) {
+                                            lastJsAlert = message.trim()
+                                            routerManager.logMessage("تأكيد JS من الراوتر: ${message.trim()}")
+                                        }
+                                        result?.confirm()
+                                        return true
+                                    }
+                                }
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(
                                         view: WebView?,
