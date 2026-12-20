@@ -19,7 +19,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
 import com.example.router.HuaweiSessionEngine
+import com.example.router.RouterAppViewModel
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
@@ -29,18 +31,20 @@ import com.example.ui.screens.MainScreen
 import com.example.ui.screens.RouterWebViewDialog
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StatusWarning
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var routerManager: RouterManager
-    private lateinit var sessionEngine: HuaweiSessionEngine
+    private val appViewModel: RouterAppViewModel by lazy {
+        ViewModelProvider(this)[RouterAppViewModel::class.java]
+    }
+    private val routerManager: RouterManager get() = appViewModel.routerManager
+    private val sessionEngine: HuaweiSessionEngine get() = appViewModel.sessionEngine
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        routerManager = RouterManager(applicationContext)
-        sessionEngine = HuaweiSessionEngine(applicationContext, routerManager)
+        // Touch ViewModel once so session survives rotation/configuration changes
+        appViewModel
 
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -176,15 +180,5 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    override fun onDestroy() {
-        if (::sessionEngine.isInitialized) {
-            sessionEngine.dispose()
-        }
-        if (::routerManager.isInitialized) {
-            routerManager.dispose()
-        }
-        super.onDestroy()
     }
 }

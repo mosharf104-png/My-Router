@@ -83,6 +83,27 @@ class RouterManager(private val context: Context) {
     private val _macFilterRules = MutableStateFlow<List<MacFilterRule>>(emptyList())
     val macFilterRules: StateFlow<List<MacFilterRule>> = _macFilterRules.asStateFlow()
 
+    private val _macFilterState = MutableStateFlow(MacFilterState())
+    val macFilterState: StateFlow<MacFilterState> = _macFilterState.asStateFlow()
+
+    private val _devicesIsStale = MutableStateFlow(false)
+    val devicesIsStale: StateFlow<Boolean> = _devicesIsStale.asStateFlow()
+
+    private val _devicesErrorMessage = MutableStateFlow<String?>(null)
+    val devicesErrorMessage: StateFlow<String?> = _devicesErrorMessage.asStateFlow()
+
+    private val _pendingDeviceMac = MutableStateFlow<String?>(null)
+    val pendingDeviceMac: StateFlow<String?> = _pendingDeviceMac.asStateFlow()
+
+    private val _capturedNetworkEvents = MutableStateFlow<List<CapturedNetworkEvent>>(emptyList())
+    val capturedNetworkEvents: StateFlow<List<CapturedNetworkEvent>> = _capturedNetworkEvents.asStateFlow()
+
+    private val _rebootProgress = MutableStateFlow(RebootProgress())
+    val rebootProgress: StateFlow<RebootProgress> = _rebootProgress.asStateFlow()
+
+    private val _lastSyncDurationMs = MutableStateFlow<Long?>(null)
+    val lastSyncDurationMs: StateFlow<Long?> = _lastSyncDurationMs.asStateFlow()
+
     private var wifiNetwork: Network? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -96,7 +117,8 @@ class RouterManager(private val context: Context) {
         SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
     fun logMessage(msg: String) {
-        val entry = "[${timestampNow()}] $msg"
+        val safeMsg = RouterSecurityHelper.sanitizeForLog(msg)
+        val entry = "[${timestampNow()}] $safeMsg"
         Log.d(tag, entry)
         val current = _debugLogs.value
         _debugLogs.value = if (current.size >= maxLogEntries) {
@@ -104,6 +126,44 @@ class RouterManager(private val context: Context) {
         } else {
             current + entry
         }
+    }
+
+    fun recordCapturedEvent(event: CapturedNetworkEvent) {
+        val safe = event.copy(
+            url = RouterSecurityHelper.sanitizeForLog(event.url),
+            sanitizedBody = RouterSecurityHelper.sanitizeForLog(event.sanitizedBody),
+            sanitizedResponsePreview = RouterSecurityHelper.sanitizeForLog(event.sanitizedResponsePreview)
+        )
+        val current = _capturedNetworkEvents.value
+        _capturedNetworkEvents.value = if (current.size >= 60) {
+            current.drop(current.size - 59) + safe
+        } else {
+            current + safe
+        }
+    }
+
+    fun setPendingDeviceMac(mac: String?) {
+        _pendingDeviceMac.value = mac?.let { RouterSecurityHelper.normalizeMac(it) }
+    }
+
+    fun setRebootProgress(stage: RebootStage, message: String? = null) {
+        _rebootProgress.value = RebootProgress(stage = stage, message = message)
+    }
+
+    fun setLastSyncDurationMs(durationMs: Long) {
+        _lastSyncDurationMs.value = durationMs
+    }
+
+    fun markMacFilterStale(errorMessage: String) {
+        _macFilterState.value = _macFilterState.value.copy(
+            isStale = true,
+            errorMessage = RouterSecurityHelper.sanitizeForLog(errorMessage)
+        )
+    }
+
+    fun markDevicesStale(errorMessage: String) {
+        _devicesIsStale.value = true
+        _devicesErrorMessage.value = RouterSecurityHelper.sanitizeForLog(errorMessage)
     }
 
     fun clearLogs() {
@@ -575,43 +635,38 @@ class RouterManager(private val context: Context) {
             _liveRouterInfo.value = updatedInfo
 
             val devsArray = obj.optJSONArray("devices")
-            if (devsArray != null && devsArray.length() > 0) {
+            val isDevicesPage = obj.optBoolean("isDevicesPage", false)
+            val devicesParseError = optNonBlank("parseError")
+            if (devsArray != null && (devsArray.length() > 0 || (isDevicesPage && devicesParseError == null))) {
                 val parsedDevices = mutableListOf<ConnectedDevice>()
                 for (i in 0 until devsArray.length()) {
                     val d = devsArray.optJSONObject(i) ?: continue
-                    val mac = d.optString("mac").trim()
+                    val rawMac = d.optString("mac").trim()
                     val ip = d.optString("ip").trim()
-                    if (mac.isNotEmpty() && ip.isNotEmpty()) {
+                    if (rawMac.isNotEmpty() && ip.isNotEmpty() && RouterSecurityHelper.isValidMacAddress(rawMac)) {
+                        val normMac = RouterSecurityHelper.normalizeMac(rawMac)
                         parsedDevices.add(
                             ConnectedDevice(
-                                id = mac,
+                                id = normMac,
                                 name = d.optString("name").ifBlank { "جهاز $ip" },
                                 ipAddress = ip,
-                                macAddress = mac,
+                                macAddress = normMac,
                                 connectionType = d.optString("type").ifBlank { "غير محدد" }
                             )
                         )
                     }
                 }
-                if (parsedDevices.isNotEmpty()) {
-                    _connectedDevices.value = parsedDevices
-                    logMessage("تم استخراج ${parsedDevices.size} جهاز متصل فعليًا من جدول الراوتر")
-                }
+                applyConnectedDevicesExtraction(
+                    devices = parsedDevices,
+                    pageFound = obj.optBoolean("pageFound", parsedDevices.isNotEmpty() || isDevicesPage),
+                    parseError = devicesParseError
+                )
             }
 
-            val macRulesArr = obj.optJSONArray("macRules")
-            if (macRulesArr != null && macRulesArr.length() > 0) {
-                val parsedRules = mutableListOf<MacFilterRule>()
-                for (i in 0 until macRulesArr.length()) {
-                    val r = macRulesArr.optJSONObject(i) ?: continue
-                    val mac = r.optString("mac").trim().uppercase()
-                    if (RouterSecurityHelper.isValidMacAddress(mac)) {
-                        parsedRules.add(MacFilterRule(macAddress = mac, label = r.optString("label").trim()))
-                    }
-                }
-                if (parsedRules.isNotEmpty()) {
-                    _macFilterRules.value = parsedRules
-                }
+            // If this extraction pass also returned structured macFilter state, apply it atomically
+            val macObj = obj.optJSONObject("macFilter")
+            if (macObj != null) {
+                applyMacFilterExtraction(macObj.toString())
             }
 
             val ssid24 = optNonBlank("wifi24Ssid")
@@ -652,6 +707,115 @@ class RouterManager(private val context: Context) {
             logMessage("تم تحديث القراءات الحقيقية من الراوتر (${updatedInfo.extractionNote})")
         } catch (e: Exception) {
             logMessage("تنبيه أثناء تحليل بيانات الراوتر: ${e.localizedMessage}")
+        }
+    }
+
+    /**
+     * Updates connected devices with strict empty-vs-failure distinction.
+     * - When pageFound == true && parseError == null: replaces cached list (even if empty!).
+     * - On parse/fetch failure: keeps cached list and marks it stale.
+     */
+    fun applyConnectedDevicesExtraction(
+        devices: List<ConnectedDevice>,
+        pageFound: Boolean,
+        parseError: String?
+    ) {
+        if (!pageFound || !parseError.isNullOrBlank()) {
+            markDevicesStale(parseError ?: "تعذر العثور على صفحة الأجهزة المتصلة في الراوتر")
+            logMessage("تعذر تحديث الأجهزة (بيانات محفوظة قديمة): ${parseError ?: "page_not_found"}")
+            return
+        }
+        _connectedDevices.value = devices.distinctBy { RouterSecurityHelper.normalizeMac(it.macAddress) }
+        _devicesIsStale.value = false
+        _devicesErrorMessage.value = null
+        logMessage("تم تحديث جدول الأجهزة المتصلة فعليًا: ${_connectedDevices.value.size} جهاز")
+    }
+
+    /**
+     * Parses strict MAC Filter page JSON.
+     * - If pageFound && parseError == null: replaces rules list even when EMPTY (so deleting the last rule clears the UI!).
+     * - Otherwise: preserves cached rules and marks them stale with the real error message.
+     */
+    fun applyMacFilterExtraction(rawJson: String?): MacFilterState {
+        if (rawJson.isNullOrBlank() || rawJson == "null") {
+            markMacFilterStale("لم تُرجع صفحة MAC Filter أي استجابة")
+            return _macFilterState.value
+        }
+        return try {
+            val cleaned = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+                org.json.JSONTokener(rawJson).nextValue()?.toString() ?: ""
+            } else rawJson
+            val obj = JSONObject(cleaned)
+            val pageFound = obj.optBoolean("pageFound", false)
+            val parseError = obj.optString("parseError", "").takeIf { it.isNotBlank() && it != "null" }
+
+            if (!pageFound || parseError != null) {
+                val err = parseError ?: "صفحة فلترة MAC غير موجودة أو لم يكتمل تحميلها"
+                markMacFilterStale(err)
+                logMessage("تعذر تحليل MAC Filter (تُحفظ القائمة القديمة كمؤقتة): $err")
+                return _macFilterState.value
+            }
+
+            fun parseMode(raw: String?): MacFilterMode = when (raw?.trim()?.lowercase()) {
+                "blacklist", "deny", "forbid", "reject", "block" -> MacFilterMode.BLACKLIST
+                "whitelist", "allow", "permit", "accept" -> MacFilterMode.WHITELIST
+                "unsupported" -> MacFilterMode.UNSUPPORTED
+                else -> MacFilterMode.UNKNOWN
+            }
+
+            val parsedRules = mutableListOf<MacFilterRule>()
+            val rulesArr = obj.optJSONArray("rules")
+            if (rulesArr != null) {
+                for (i in 0 until rulesArr.length()) {
+                    val r = rulesArr.optJSONObject(i) ?: continue
+                    val rawMac = r.optString("mac").trim()
+                    if (RouterSecurityHelper.isValidMacAddress(rawMac)) {
+                        val normMac = RouterSecurityHelper.normalizeMac(rawMac)
+                        val rowIdx = if (r.has("rowIndex") && !r.isNull("rowIndex")) r.optInt("rowIndex") else null
+                        parsedRules.add(
+                            MacFilterRule(
+                                macAddress = normMac,
+                                label = r.optString("label").trim(),
+                                rowIndex = rowIdx
+                            )
+                        )
+                    }
+                }
+            }
+
+            val supported = mutableListOf<MacFilterMode>()
+            val supArr = obj.optJSONArray("supportedModes")
+            if (supArr != null) {
+                for (i in 0 until supArr.length()) {
+                    val m = parseMode(supArr.optString(i))
+                    if ((m == MacFilterMode.BLACKLIST || m == MacFilterMode.WHITELIST) && m !in supported) {
+                        supported.add(m)
+                    }
+                }
+            }
+
+            val currentMode = parseMode(obj.optString("currentMode", ""))
+            val rawModeLabel = obj.optString("rawModeLabel", "").takeIf { it.isNotBlank() && it != "null" }
+            val enabledVal = if (obj.has("enabled") && !obj.isNull("enabled")) obj.optBoolean("enabled") else null
+
+            val newState = MacFilterState(
+                pageFound = true,
+                isStale = false,
+                errorMessage = null,
+                enabled = enabledVal,
+                currentMode = currentMode,
+                rawModeLabel = rawModeLabel,
+                supportedModes = supported,
+                rules = parsedRules.distinctBy { it.macAddress },
+                lastUpdatedAt = timestampNow()
+            )
+            _macFilterState.value = newState
+            _macFilterRules.value = newState.rules
+            logMessage("تم قراءة MAC Filter فعليًا: enabled=$enabledVal mode=${currentMode.name} supported=${supported.map { it.name }} rules=${newState.rules.size}")
+            newState
+        } catch (e: Exception) {
+            markMacFilterStale("خطأ تحليل MAC Filter: ${e.localizedMessage ?: "غير معروف"}")
+            _macFilterState.value
         }
     }
 
@@ -745,8 +909,15 @@ class RouterManager(private val context: Context) {
         }
         _liveRouterInfo.value = LiveRouterInfo()
         _connectedDevices.value = emptyList()
+        _devicesIsStale.value = false
+        _devicesErrorMessage.value = null
         _liveWifiBands.value = emptyList()
         _macFilterRules.value = emptyList()
+        _macFilterState.value = MacFilterState()
+        _pendingDeviceMac.value = null
+        _capturedNetworkEvents.value = emptyList()
+        _rebootProgress.value = RebootProgress()
+        _lastSyncDurationMs.value = null
         _actionStatus.value = RouterActionStatus()
         _activeBaseUrl.value = null
         _probeResult.value = null

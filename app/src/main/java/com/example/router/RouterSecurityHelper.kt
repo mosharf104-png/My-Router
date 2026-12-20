@@ -60,6 +60,28 @@ object RouterSecurityHelper {
     fun isValidMacAddress(input: String): Boolean = MAC_REGEX.matches(input.trim())
 
     /**
+     * Normalizes a valid MAC address to uppercase colon-separated form (AA:BB:CC:DD:EE:FF).
+     */
+    fun normalizeMac(input: String): String =
+        input.trim().uppercase().replace("-", ":")
+
+    private val SECRET_KV_REGEX = Regex(
+        pattern = "(?i)(password|passwd|pwd|pass|psk|wpapsk|token|onttoken|x\\.x_hw_token|cookie|set-cookie|authorization|secret|sessionid)=([^&\\s\"'\\}\\],]*)"
+    )
+    private val SECRET_JSON_REGEX = Regex(
+        pattern = "(?i)\"(password|passwd|pwd|pass|psk|wpapsk|token|onttoken|cookie|authorization|secret)\"\\s*:\\s*\"[^\"]*\""
+    )
+
+    /**
+     * Redacts passwords, tokens, cookies, and auth headers before writing text to logs or state.
+     */
+    fun sanitizeForLog(raw: String): String {
+        if (raw.isBlank()) return raw
+        val step1 = SECRET_KV_REGEX.replace(raw) { m -> "${m.groupValues[1]}=[REDACTED]" }
+        return SECRET_JSON_REGEX.replace(step1) { m -> "\"${m.groupValues[1]}\":\"[REDACTED]\"" }
+    }
+
+    /**
      * Safely quotes strings for evaluation inside JavaScript to eliminate XSS/JS injection.
      */
     fun quoteForJs(value: String): String = JSONObject.quote(value)

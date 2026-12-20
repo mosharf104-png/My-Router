@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.router.HuaweiSessionEngine
+import com.example.router.RebootStage
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
@@ -42,6 +43,8 @@ fun DashboardTab(
     val actionStatus by routerManager.actionStatus.collectAsState()
     val devices by routerManager.connectedDevices.collectAsState()
     val bands by routerManager.liveWifiBands.collectAsState()
+    val rebootProgress by routerManager.rebootProgress.collectAsState()
+    val lastSyncDurationMs by routerManager.lastSyncDurationMs.collectAsState()
     val coroutineScope = rememberCoroutineScope()
 
     var showRebootConfirm by remember { mutableStateOf(false) }
@@ -120,7 +123,8 @@ fun DashboardTab(
 
                 if (info.lastUpdatedAt != null) {
                     Text(
-                        text = "آخر مزامنة حية من الراوتر: ${info.lastUpdatedAt}",
+                        text = "آخر مزامنة حية: ${info.lastUpdatedAt}" +
+                            (lastSyncDurationMs?.let { " • خلال ${it}ms" } ?: ""),
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.8f)
                     )
@@ -358,10 +362,27 @@ fun DashboardTab(
                     )
                 }
                 Text(
-                    text = "يرسل أمر إعادة الإقلاع الحقيقي مباشرة إلى راوتر Huawei DN8245V-56 من داخل التطبيق دون فتح صفحة الويب.",
+                    text = "يرسل أمر إعادة الإقلاع الحقيقي مباشرة إلى reset.asp ويتحقق من انقطاع الراوتر ثم عودته للعمل.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (rebootProgress.stage != RebootStage.IDLE && !rebootProgress.message.isNullOrBlank()) {
+                    Surface(
+                        color = when (rebootProgress.stage) {
+                            RebootStage.COMPLETED_BACK_ONLINE -> StatusOnline.copy(alpha = 0.16f)
+                            RebootStage.FAILED, RebootStage.UNVERIFIED_TIMEOUT -> StatusWarning.copy(alpha = 0.16f)
+                            else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = rebootProgress.message ?: "",
+                            modifier = Modifier.padding(10.dp),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
                 Button(
                     onClick = { showRebootConfirm = true },
                     enabled = !actionStatus.isBusy,

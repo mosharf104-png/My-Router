@@ -119,7 +119,70 @@ data class LiveWifiBand(
  */
 data class MacFilterRule(
     val macAddress: String,
-    val label: String = ""
+    val label: String = "",
+    val rowIndex: Int? = null
+)
+
+/**
+ * Filter policy mode reported by the actual Huawei DN8245V-56 firmware page.
+ */
+enum class MacFilterMode(val labelAr: String) {
+    UNKNOWN("غير معروف"),
+    BLACKLIST("قائمة سوداء (حظر)"),
+    WHITELIST("قائمة بيضاء (سماح)"),
+    UNSUPPORTED("غير مدعوم")
+}
+
+/**
+ * Full real state of the router's MAC Filter page, distinguishing empty-valid vs stale/failed.
+ */
+data class MacFilterState(
+    val pageFound: Boolean = false,
+    val isStale: Boolean = false,
+    val errorMessage: String? = null,
+    val enabled: Boolean? = null,
+    val currentMode: MacFilterMode = MacFilterMode.UNKNOWN,
+    val rawModeLabel: String? = null,
+    val supportedModes: List<MacFilterMode> = emptyList(),
+    val rules: List<MacFilterRule> = emptyList(),
+    val lastUpdatedAt: String? = null
+) {
+    fun isMacBlocked(mac: String): Boolean {
+        val norm = RouterSecurityHelper.normalizeMac(mac)
+        return rules.any { RouterSecurityHelper.normalizeMac(it.macAddress) == norm }
+    }
+}
+
+/**
+ * Sanitized HTTP request/response captured by the in-page XHR/fetch recorder bridge.
+ * Never contains plaintext passwords, tokens, or cookies.
+ */
+data class CapturedNetworkEvent(
+    val kind: String, // "xhr" or "fetch"
+    val method: String,
+    val url: String,
+    val sanitizedBody: String,
+    val status: Int,
+    val sanitizedResponsePreview: String,
+    val timestampMs: Long
+)
+
+/**
+ * Real lifecycle stage for hardware reboot verification.
+ */
+enum class RebootStage {
+    IDLE,
+    SUBMITTING,
+    ACCEPTED_WAITING_DOWN,
+    CONFIRMED_DOWN_WAITING_UP,
+    COMPLETED_BACK_ONLINE,
+    UNVERIFIED_TIMEOUT,
+    FAILED
+}
+
+data class RebootProgress(
+    val stage: RebootStage = RebootStage.IDLE,
+    val message: String? = null
 )
 
 /**
@@ -136,18 +199,18 @@ sealed class RouterCommandResult {
  */
 enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val candidatePaths: List<String>) {
     HOME("لوحة الراوتر الرئيسية", listOf("status", "overview", "home", "index"), listOf("/index.asp", "/html/amp/wlaninfo/wlaninfo.asp", "/")),
-    DEVICE_INFO("معلومات الجهاز والخط", listOf("device info", "devinfo", "device", "dsl", "wan info", "line", "status"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/ssmp/devinfo/devinfo.asp", "/html/bbsp/waninfo/waninfo.asp", "/html/amp/dslinfo/dslinfo.asp", "/html/amp/ethinfo/ethinfo.asp")),
-    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("user device", "dhcp", "lan device", "connected", "userdev", "lanuser"), listOf("/html/bbsp/userdevinfo/userdevinfo.asp", "/html/bbsp/userdevinfo/userdevinfosmart.asp", "/html/bbsp/common/GetLanUserDevInfo.asp")),
-    WIFI_24("إعدادات واي فاي 2.4GHz", listOf("2.4g", "wlan basic", "wlaninfo", "wifi", "wlan"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
-    WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan5", "wlan basic", "wlaninfo", "wifi"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
+    DEVICE_INFO("معلومات الجهاز والخط", listOf("device info", "devinfo", "dsl", "wan info"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/ssmp/devinfo/devinfo.asp", "/html/bbsp/waninfo/waninfo.asp", "/html/amp/dslinfo/dslinfo.asp", "/html/amp/ethinfo/ethinfo.asp")),
+    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("user device", "dhcp", "lan device", "userdev", "lanuser"), listOf("/html/bbsp/userdevinfo/userdevinfo.asp", "/html/bbsp/userdevinfo/userdevinfosmart.asp", "/html/bbsp/common/GetLanUserDevInfo.asp")),
+    WIFI_24("إعدادات واي فاي 2.4GHz", listOf("2.4g", "wlan basic", "wlaninfo"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
+    WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan5", "wlan basic", "wlaninfo"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
     GUEST_WIFI("شبكة الضيوف", listOf("guest", "ssid2"), listOf("/html/amp/wlanbasic/WlanGuest.asp", "/html/amp/wlanbasic/WlanBasic.asp")),
     WPS("إعدادات WPS", listOf("wps"), listOf("/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlanadv/WlanAdvance.asp")),
-    MAC_FILTER("فلترة عناوين MAC", listOf("mac filter", "wlan mac", "mac"), listOf("/html/bbsp/wlanmacfilter/wlanmacfilter.asp", "/html/bbsp/macfilter/macfilter.asp")),
+    MAC_FILTER("فلترة عناوين MAC", listOf("wlanmacfilter", "macfilter", "mac filter"), listOf("/html/bbsp/wlanmacfilter/wlanmacfilter.asp", "/html/bbsp/macfilter/macfilter.asp")),
     PARENTAL_CONTROL("الرقابة الأبوية", listOf("parental", "time"), listOf("/html/bbsp/parentalctrl/parentalctrlstatus.asp")),
     ADMIN_PASSWORD("كلمة مرور المشرف", listOf("account", "modify password", "password", "admin"), listOf("/html/ssmp/accoutcfg/accountadmin.asp", "/html/ssmp/accoutcfg/account.asp")),
     DNS_LAN_DHCP("إعدادات LAN و DHCP و DNS", listOf("dhcp", "lan address", "dns"), listOf("/html/bbsp/dhcpservercfg/dhcp2.asp", "/html/bbsp/lanaddress/lanaddress.asp")),
     PORT_FORWARDING("تحويل المنافذ و DMZ", listOf("port mapping", "port forward", "dmz", "upnp"), listOf("/html/bbsp/portmapping/portmapping.asp", "/html/bbsp/dmz/dmz.asp")),
-    REBOOT("إعادة تشغيل الراوتر", listOf("reboot", "reset", "restart"), listOf("/html/ssmp/reset/reset.asp")),
+    REBOOT("إعادة تشغيل الراوتر", listOf("reset/reset.asp", "reboot.asp"), listOf("/html/ssmp/reset/reset.asp")),
     BACKUP_RESTORE("النسخ الاحتياطي والاستعادة", listOf("cfgfile", "backup", "restore"), listOf("/html/ssmp/cfgfile/cfgfile.asp"))
 }
 

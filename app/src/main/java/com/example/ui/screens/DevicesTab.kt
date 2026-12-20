@@ -25,8 +25,11 @@ import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterCommandResult
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
+import com.example.router.RouterSecurityHelper
 import com.example.ui.theme.Band24Color
 import com.example.ui.theme.Band5Color
+import com.example.ui.theme.StatusOnline
+import com.example.ui.theme.StatusWarning
 import kotlinx.coroutines.launch
 
 @Composable
@@ -36,17 +39,21 @@ fun DevicesTab(
     onOpenFallbackPage: (RouterPageTarget) -> Unit
 ) {
     val devices by routerManager.connectedDevices.collectAsState()
+    val devicesIsStale by routerManager.devicesIsStale.collectAsState()
+    val devicesErr by routerManager.devicesErrorMessage.collectAsState()
+    val macFilterState by routerManager.macFilterState.collectAsState()
+    val pendingDeviceMac by routerManager.pendingDeviceMac.collectAsState()
     val actionStatus by routerManager.actionStatus.collectAsState()
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    var deviceToBlock by remember { mutableStateOf<ConnectedDevice?>(null) }
+    var deviceToConfirm by remember { mutableStateOf<Pair<ConnectedDevice, Boolean>?>(null) } // device to isBlocked
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -62,7 +69,7 @@ fun DevicesTab(
                 )
                 Text(
                     text = if (devices.isEmpty()) "اضغط تحديث لسحب القائمة الحقيقية"
-                    else "متصل الآن: ${devices.size} جهاز حقيقي",
+                    else "الأجهزة: ${devices.size} • قواعد الحظر: ${macFilterState.rules.size}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -70,9 +77,7 @@ fun DevicesTab(
             FilledTonalButton(
                 onClick = {
                     if (!actionStatus.isBusy) {
-                        coroutineScope.launch {
-                            sessionEngine.refreshSection(RouterPageTarget.CONNECTED_DEVICES)
-                        }
+                        sessionEngine.launchSyncAll()
                     }
                 },
                 enabled = !actionStatus.isBusy,
@@ -82,6 +87,31 @@ fun DevicesTab(
                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("تحديث")
+            }
+        }
+
+        if (devicesIsStale || macFilterState.isStale) {
+            Surface(
+                color = StatusWarning.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = StatusWarning, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = buildString {
+                            append("قد تكون البيانات قديمة (فشل آخر تحديث)")
+                            val reason = devicesErr ?: macFilterState.errorMessage
+                            if (!reason.isNullOrBlank()) append(": $reason")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
 
@@ -99,7 +129,7 @@ fun DevicesTab(
                     Icon(Icons.Default.DevicesOther, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(52.dp))
                     Text("لا توجد أجهزة مقروءة بعد", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "اضغط الزر بالأسفل ليسحب التطبيق قائمة الأجهزة المتصلة فعليًا (الاسم وIP وMAC) ويعرضها هنا مباشرة.",
+                        text = "اضغط الزر بالأسفل ليسحب التطبيق الأجهزة وقواعد الحظر في نفس الوقت مباشرة من الراوتر.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -107,9 +137,7 @@ fun DevicesTab(
                     Button(
                         onClick = {
                             if (!actionStatus.isBusy) {
-                                coroutineScope.launch {
-                                    sessionEngine.refreshSection(RouterPageTarget.CONNECTED_DEVICES)
-                                }
+                                sessionEngine.launchSyncAll()
                             }
                         },
                         enabled = !actionStatus.isBusy,
@@ -118,7 +146,7 @@ fun DevicesTab(
                     ) {
                         Icon(Icons.Default.Sync, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("سحب الأجهزة الآن داخل التطبيق", fontWeight = FontWeight.Bold)
+                        Text("سحب الأجهزة وقواعد الحظر", fontWeight = FontWeight.Bold)
                     }
                     TextButton(
                         onClick = { onOpenFallbackPage(RouterPageTarget.CONNECTED_DEVICES) },
@@ -133,36 +161,62 @@ fun DevicesTab(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(devices, key = { it.macAddress }) { device ->
+                items(devices, key = { RouterSecurityHelper.normalizeMac(it.macAddress) }) { device ->
+                    val normMac = RouterSecurityHelper.normalizeMac(device.macAddress)
+                    val isBlocked = macFilterState.isMacBlocked(normMac)
+                    val isThisRowPending = pendingDeviceMac == normMac
                     DeviceCard(
                         device = device,
-                        busy = actionStatus.isBusy,
+                        isBlocked = isBlocked,
+                        isPending = isThisRowPending,
+                        globalCommandBusy = actionStatus.isBusy,
                         onCopy = { value, label ->
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
                             Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
                         },
-                        onBlock = { deviceToBlock = device }
+                        onToggleBlock = { deviceToConfirm = device to isBlocked }
                     )
                 }
             }
         }
     }
 
-    deviceToBlock?.let { target ->
+    deviceToConfirm?.let { (target, currentlyBlocked) ->
         AlertDialog(
-            onDismissRequest = { deviceToBlock = null },
-            icon = { Icon(Icons.Default.Block, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-            title = { Text("حظر الجهاز داخل الراوتر", fontWeight = FontWeight.Bold) },
+            onDismissRequest = { deviceToConfirm = null },
+            icon = {
+                Icon(
+                    imageVector = if (currentlyBlocked) Icons.Default.LockOpen else Icons.Default.Block,
+                    contentDescription = null,
+                    tint = if (currentlyBlocked) StatusOnline else MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = if (currentlyBlocked) "إلغاء حظر الجهاز" else "حظر الجهاز داخل الراوتر",
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
-                Text("سيضيف التطبيق عنوان MAC التالي إلى قائمة الحظر (MAC Filter) داخل راوترك مباشرة:\n${target.name}\n${target.macAddress}")
+                Text(
+                    if (currentlyBlocked) {
+                        "سيحذف التطبيق قاعدة MAC التالية من الراوتر ويتحقق بإعادة قراءة القائمة:\n${target.name}\n${target.macAddress}"
+                    } else {
+                        "سيضيف التطبيق عنوان MAC التالي إلى قائمة الحظر، ويفعّل الفلتر إن لزم الأمر، ثم يعيد قراءة القائمة للتأكد من قبول الراوتر:\n${target.name}\n${target.macAddress}"
+                    }
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        deviceToBlock = null
+                        deviceToConfirm = null
                         coroutineScope.launch {
-                            val res = sessionEngine.blockDeviceMac(target.macAddress)
+                            val res = if (currentlyBlocked) {
+                                sessionEngine.unblockDeviceMac(target.macAddress)
+                            } else {
+                                sessionEngine.blockDeviceMac(target.macAddress)
+                            }
                             val msg = when (res) {
                                 is RouterCommandResult.Success -> res.message
                                 is RouterCommandResult.Failed -> res.message
@@ -171,13 +225,15 @@ fun DevicesTab(
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (currentlyBlocked) StatusOnline else MaterialTheme.colorScheme.error
+                    )
                 ) {
-                    Text("تأكيد الحظر")
+                    Text(if (currentlyBlocked) "تأكيد إلغاء الحظر" else "تأكيد الحظر")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deviceToBlock = null }) { Text("إلغاء") }
+                TextButton(onClick = { deviceToConfirm = null }) { Text("إلغاء") }
             }
         )
     }
@@ -186,9 +242,11 @@ fun DevicesTab(
 @Composable
 private fun DeviceCard(
     device: ConnectedDevice,
-    busy: Boolean,
+    isBlocked: Boolean,
+    isPending: Boolean,
+    globalCommandBusy: Boolean,
     onCopy: (String, String) -> Unit,
-    onBlock: () -> Unit
+    onToggleBlock: () -> Unit
 ) {
     val badgeColor = when (device.connectionType) {
         "5GHz" -> Band5Color
@@ -197,7 +255,7 @@ private fun DeviceCard(
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().testTag("device_card_${device.macAddress}"),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
@@ -216,18 +274,31 @@ private fun DeviceCard(
                     Icon(
                         imageVector = if (device.connectionType == "LAN") Icons.Default.Computer else Icons.Default.Smartphone,
                         contentDescription = null,
-                        tint = badgeColor
+                        tint = if (isBlocked) MaterialTheme.colorScheme.error else badgeColor
                     )
                     Text(text = device.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
-                Surface(color = badgeColor, shape = RoundedCornerShape(8.dp)) {
-                    Text(
-                        text = device.connectionType,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (isBlocked) {
+                        Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(8.dp)) {
+                            Text(
+                                text = "محظور",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    Surface(color = badgeColor, shape = RoundedCornerShape(8.dp)) {
+                        Text(
+                            text = device.connectionType,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -244,20 +315,35 @@ private fun DeviceCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("نسخ MAC")
                 }
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                // Single Block / Unblock action matching live router MAC filter rules; spinner strictly on this row!
                 FilledTonalButton(
-                    onClick = onBlock,
-                    enabled = !busy,
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = onToggleBlock,
+                    enabled = !isPending && !globalCommandBusy,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("device_toggle_block_${device.macAddress}"),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.error
+                        containerColor = if (isBlocked) StatusOnline.copy(alpha = 0.16f) else MaterialTheme.colorScheme.errorContainer,
+                        contentColor = if (isBlocked) StatusOnline else MaterialTheme.colorScheme.error
                     )
                 ) {
-                    Icon(Icons.Default.Block, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("حظر الجهاز")
+                    if (isPending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = if (isBlocked) StatusOnline else MaterialTheme.colorScheme.error
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (isBlocked) "جارِ الفك..." else "جارِ الحظر...")
+                    } else {
+                        Icon(
+                            imageVector = if (isBlocked) Icons.Default.LockOpen else Icons.Default.Block,
+                            contentDescription = if (isBlocked) "إلغاء حظر الجهاز" else "حظر الجهاز",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isBlocked) "إلغاء الحظر" else "حظر الجهاز")
+                    }
                 }
             }
         }

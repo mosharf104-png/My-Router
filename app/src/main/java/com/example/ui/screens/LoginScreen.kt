@@ -216,7 +216,7 @@ fun LoginScreen(
                         color = Color.White
                     )
                     Text(
-                        text = "تحكم مباشر من داخل التطبيق في Huawei DN8245V-56 • v2.1",
+                        text = "تحكم مباشر من داخل التطبيق في Huawei DN8245V-56 • v2.2",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.88f),
                         textAlign = TextAlign.Center

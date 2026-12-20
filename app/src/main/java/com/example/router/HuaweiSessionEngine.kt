@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.JsResult
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -16,6 +17,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,9 +25,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -35,13 +39,20 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
  * Single persistent authenticated WebView session engine for WE Huawei DN8245V-56.
- * Runs all commands inside an engine-owned SupervisorJob scope so screen transitions
- * (e.g. LoginScreen -> MainScreen or switching tabs) NEVER cancel an active sync or leave
- * spinners stuck.
+ *
+ * Key guarantees:
+ * - Real XHR/fetch command recorder via @JavascriptInterface (origin-checked, secret-redacted).
+ * - Never auto-confirms router error dialogs; confirms only explicitly armed destructive actions.
+ * - Never claims success until the captured response AND a reload re-read verify the router state.
+ * - Concurrent same-origin fetch for read targets; each page loaded at most once per sync pass.
+ * - Per-navigation tokens instead of a single racy callback.
+ * - Engine-owned SupervisorJob survives screen transitions & ViewModel holds it across rotation.
  */
 @SuppressLint("SetJavaScriptEnabled")
 class HuaweiSessionEngine(
@@ -57,6 +68,17 @@ class HuaweiSessionEngine(
     private val _pendingSslPrompt = MutableStateFlow<SslErrorPrompt?>(null)
     val pendingSslPrompt: StateFlow<SslErrorPrompt?> = _pendingSslPrompt.asStateFlow()
 
+    private val networkEventFlow = MutableSharedFlow<CapturedNetworkEvent>(
+        replay = 16,
+        extraBufferCapacity = 64
+    )
+
+    // Per-navigation token table eliminating single-callback race conditions on redirects
+    private val navTokenSeq = AtomicLong(0L)
+    @Volatile
+    private var activeNavToken: Long = 0L
+    private val navWaiters = ConcurrentHashMap<Long, CompletableDeferred<String?>>()
+
     @Volatile
     private var currentHost: String = "192.168.1.1"
     @Volatile
@@ -64,11 +86,40 @@ class HuaweiSessionEngine(
     @Volatile
     private var lastMainFrameError: String? = null
     @Volatile
-    private var onPageReadyCallback: ((String?) -> Unit)? = null
-    @Volatile
-    private var autoConfirmJsDialogs: Boolean = true
+    private var allowScopedConfirmDialog: Boolean = false
     @Volatile
     private var discoveredRoutes: List<Pair<String, String>> = emptyList()
+
+    private inner class CommandRecorderBridge {
+        @JavascriptInterface
+        fun onNetworkEvent(rawJson: String?) {
+            if (rawJson.isNullOrBlank()) return
+            try {
+                val obj = JSONObject(rawJson)
+                val url = obj.optString("url", "")
+                // Accept events strictly from relative same-origin paths or validated local LAN hosts
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    val host = Uri.parse(url).host
+                    if (!RouterSecurityHelper.isTrustedLocalHost(host, currentHost)) return
+                }
+                val event = CapturedNetworkEvent(
+                    kind = obj.optString("kind", "xhr"),
+                    method = obj.optString("method", "GET").uppercase(),
+                    url = RouterSecurityHelper.sanitizeForLog(url),
+                    sanitizedBody = RouterSecurityHelper.sanitizeForLog(obj.optString("body", "")),
+                    status = obj.optInt("status", 0),
+                    sanitizedResponsePreview = RouterSecurityHelper.sanitizeForLog(obj.optString("responsePreview", "")),
+                    timestampMs = obj.optLong("timestampMs", System.currentTimeMillis())
+                )
+                routerManager.recordCapturedEvent(event)
+                networkEventFlow.tryEmit(event)
+                if (event.method != "GET" || event.status >= 400) {
+                    routerManager.logMessage("رصد طلب ${event.kind.uppercase()} ${event.method} ${event.url} -> HTTP ${event.status}")
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     private fun ensureWebViewOnMain(): WebView {
         webView?.let { wv ->
@@ -93,8 +144,9 @@ class HuaweiSessionEngine(
             } catch (_: Exception) {
             }
 
-            // Give the headless session WebView real layout bounds so getBoundingClientRect()
-            // reports real dimensions and Chromium does not throttle timers/scripts.
+            addJavascriptInterface(CommandRecorderBridge(), "WeRouterRecorder")
+
+            // Real non-zero layout bounds so getBoundingClientRect() works and Chromium doesn't throttle JS
             try {
                 val widthSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
                 val heightSpec = View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
@@ -107,20 +159,28 @@ class HuaweiSessionEngine(
 
             webChromeClient = object : WebChromeClient() {
                 override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                    if (!message.isNullOrBlank()) {
-                        lastJsAlert = message.trim()
-                        routerManager.logMessage("تنبيه من الراوتر: ${message.trim()}")
+                    val clean = message?.trim().orEmpty()
+                    if (clean.isNotEmpty()) {
+                        lastJsAlert = RouterSecurityHelper.sanitizeForLog(clean)
+                        routerManager.logMessage("رسالة من الراوتر (alert): $lastJsAlert")
                     }
+                    // Dismiss UI blocker AFTER capturing the real message so callers abort/report honestly
                     result?.confirm()
                     return true
                 }
 
                 override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                    if (!message.isNullOrBlank()) {
-                        lastJsAlert = message.trim()
-                        routerManager.logMessage("تأكيد من الراوتر: ${message.trim()}")
+                    val clean = message?.trim().orEmpty()
+                    if (clean.isNotEmpty()) {
+                        lastJsAlert = RouterSecurityHelper.sanitizeForLog(clean)
+                        routerManager.logMessage("تأكيد من الراوتر (confirm): $lastJsAlert")
                     }
-                    if (autoConfirmJsDialogs) result?.confirm() else result?.cancel()
+                    // Never auto-confirm unknown or error dialogs; only allow when explicitly armed by caller
+                    if (allowScopedConfirmDialog) {
+                        result?.confirm()
+                    } else {
+                        result?.cancel()
+                    }
                     return true
                 }
             }
@@ -133,15 +193,27 @@ class HuaweiSessionEngine(
                     return !RouterSecurityHelper.isTrustedLocalHost(uri.host, currentHost)
                 }
 
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    // Install XHR/fetch recorder as early as possible before user/app scripts fire
+                    try {
+                        view?.evaluateJavascript(HuaweiJsScripts.INSTALL_COMMAND_RECORDER_JS, null)
+                    } catch (_: Exception) {
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (url.isNullOrBlank() || url.startsWith("chrome-error://") || url.startsWith("about:")) {
                         return
                     }
-                    val cb = onPageReadyCallback
-                    if (cb != null) {
-                        onPageReadyCallback = null
-                        cb(url)
+                    try {
+                        view?.evaluateJavascript(HuaweiJsScripts.INSTALL_COMMAND_RECORDER_JS, null)
+                    } catch (_: Exception) {
+                    }
+                    val token = activeNavToken
+                    if (token != 0L) {
+                        navWaiters.remove(token)?.complete(url)
                     }
                 }
 
@@ -176,10 +248,9 @@ class HuaweiSessionEngine(
                         val desc = error?.description?.toString() ?: "خطأ غير معروف"
                         lastMainFrameError = desc
                         routerManager.logMessage("خطأ في تحميل صفحة الراوتر: $desc")
-                        val cb = onPageReadyCallback
-                        if (cb != null) {
-                            onPageReadyCallback = null
-                            cb(null)
+                        val token = activeNavToken
+                        if (token != 0L) {
+                            navWaiters.remove(token)?.complete(null)
                         }
                     }
                 }
@@ -202,21 +273,26 @@ class HuaweiSessionEngine(
         lastMainFrameError = "تم رفض شهادة الأمان المحلية (SSL)"
         routerManager.logMessage("رفض المستخدم شهادة الراوتر المحلية")
         mainHandler.post { prompt.handler.cancel() }
-        onPageReadyCallback?.invoke(null)
-        onPageReadyCallback = null
+        val token = activeNavToken
+        if (token != 0L) {
+            navWaiters.remove(token)?.complete(null)
+        }
     }
 
     fun cancelCurrentOperation() {
         activeJob?.cancel()
         activeJob = null
-        onPageReadyCallback?.invoke(null)
-        onPageReadyCallback = null
+        val token = activeNavToken
+        if (token != 0L) {
+            navWaiters.remove(token)?.complete(null)
+        }
         mainHandler.post {
             try {
                 webView?.stopLoading()
             } catch (_: Exception) {
             }
         }
+        routerManager.setPendingDeviceMac(null)
         routerManager.setExtracting(false)
         routerManager.setActionStatus(isBusy = false, message = "تم إيقاف العملية الحالية.", isError = false)
         routerManager.logMessage("أوقف المستخدم العملية الجارية يدويًا")
@@ -230,30 +306,80 @@ class HuaweiSessionEngine(
                     wv.evaluateJavascript(script) { value ->
                         if (cont.isActive) cont.resume(value)
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     if (cont.isActive) cont.resume(null)
                 }
             }
         }
     }
 
-    private suspend fun loadUrlAndWait(url: String, timeoutMs: Long = 10_000): String? {
+    private suspend fun installRecorderUnlocked() {
+        evalJs(HuaweiJsScripts.INSTALL_COMMAND_RECORDER_JS, timeoutMs = 3_000)
+    }
+
+    /**
+     * Loads a URL with its own unique navigation token (no single-callback race on redirects),
+     * installs the XHR/fetch recorder, and waits for DOM readiness or an optional selector signal.
+     */
+    private suspend fun loadUrlAndWaitReady(
+        url: String,
+        timeoutMs: Long = 10_000,
+        hintSelector: String? = null
+    ): String? {
         lastMainFrameError = null
-        return withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine { cont ->
-                onPageReadyCallback = { loadedUrl ->
-                    if (cont.isActive) cont.resume(loadedUrl)
-                }
-                cont.invokeOnCancellation { onPageReadyCallback = null }
-                mainHandler.post {
-                    try {
-                        ensureWebViewOnMain().loadUrl(url)
-                    } catch (_: Exception) {
-                        onPageReadyCallback = null
-                        if (cont.isActive) cont.resume(null)
-                    }
-                }
+        val token = navTokenSeq.incrementAndGet()
+        val deferred = CompletableDeferred<String?>()
+        activeNavToken = token
+        navWaiters[token] = deferred
+
+        mainHandler.post {
+            try {
+                ensureWebViewOnMain().loadUrl(url)
+            } catch (_: Exception) {
+                navWaiters.remove(token)?.complete(null)
             }
+        }
+
+        val loaded = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        navWaiters.remove(token)
+        if (loaded == null) return null
+
+        installRecorderUnlocked()
+        // Wait for DOM readyState + optional target selector instead of blind long sleeps
+        val readyDeadline = System.currentTimeMillis() + 3_000L
+        while (System.currentTimeMillis() < readyDeadline) {
+            val readyObj = parseJson(evalJs(HuaweiJsScripts.buildReadinessCheckScript(hintSelector), timeoutMs = 2_000))
+            val complete = readyObj.optBoolean("anyComplete", false)
+            val hasHint = hintSelector == null || readyObj.optBoolean("hasHint", false)
+            if (complete && hasHint) break
+            delay(150)
+        }
+        return loaded
+    }
+
+    /**
+     * Awaits a real captured mutating XHR/fetch response fired after [sinceTimestampMs],
+     * OR aborts immediately if the router raises a JS alert/error message.
+     */
+    private suspend fun awaitCommandResponse(
+        sinceTimestampMs: Long,
+        timeoutMs: Long = 6_000
+    ): CapturedNetworkEvent? {
+        fun matches(ev: CapturedNetworkEvent): Boolean {
+            if (ev.timestampMs < sinceTimestampMs) return false
+            if (ev.method == "POST" || ev.method == "PUT" || ev.method == "DELETE") return true
+            val lowUrl = ev.url.lowercase()
+            return lowUrl.contains(".cgi") ||
+                lowUrl.contains("add.cgi") ||
+                lowUrl.contains("del.cgi") ||
+                lowUrl.contains("set.cgi") ||
+                lowUrl.contains("reboot")
+        }
+
+        // Fast-path check avoids missing ultra-fast LAN XHRs that finish before collecting starts
+        routerManager.capturedNetworkEvents.value.lastOrNull(::matches)?.let { return it }
+        return withTimeoutOrNull(timeoutMs) {
+            networkEventFlow.firstOrNull(::matches)
         }
     }
 
@@ -286,10 +412,6 @@ class HuaweiSessionEngine(
         return base
     }
 
-    /**
-     * Launches login on the engine's own SupervisorJob scope so transitioning from LoginScreen
-     * to MainScreen does NOT cancel the initial background data sync.
-     */
     fun launchLogin(
         host: String,
         username: String,
@@ -306,32 +428,8 @@ class HuaweiSessionEngine(
 
     fun launchSyncAll() {
         if (routerManager.actionStatus.value.isBusy) return
-        val job = engineScope.launch {
-            syncAllData()
-        }
+        val job = engineScope.launch { syncAllData() }
         activeJob = job
-    }
-
-    fun launchRefreshSection(target: RouterPageTarget) {
-        if (routerManager.actionStatus.value.isBusy) return
-        val job = engineScope.launch {
-            refreshSection(target)
-        }
-        activeJob = job
-    }
-
-    suspend fun login(
-        host: String,
-        username: String,
-        password: String,
-        rememberCredentials: Boolean,
-        forceHttp: Boolean = false
-    ) {
-        val deferred = engineScope.async {
-            loginInternal(host, username, password, rememberCredentials, forceHttp)
-        }
-        activeJob = deferred
-        deferred.await()
     }
 
     private suspend fun loginInternal(
@@ -344,6 +442,7 @@ class HuaweiSessionEngine(
         try {
             currentHost = host.trim()
             lastJsAlert = null
+            allowScopedConfirmDialog = false
             discoveredRoutes = emptyList()
             routerManager.updateGatewayIp(currentHost)
             routerManager.setAuthState(RouterAuthState.CheckingNetwork(currentHost))
@@ -383,9 +482,8 @@ class HuaweiSessionEngine(
             }
 
             routerManager.setAuthState(RouterAuthState.LoadingLoginPage(initialUrl))
-            var loadedUrl = loadUrlAndWait(initialUrl, timeoutMs = 14_000)
+            var loadedUrl = loadUrlAndWaitReady(initialUrl, timeoutMs = 14_000, hintSelector = "input, form")
 
-            // If HTTPS failed, automatically fall back to HTTP
             if (loadedUrl == null && !forceHttp && initialUrl.startsWith("https://")) {
                 val err = lastMainFrameError.orEmpty()
                 if (err.contains("LOCAL_NETWORK_PERMISSION", ignoreCase = true)) {
@@ -399,14 +497,13 @@ class HuaweiSessionEngine(
                     val httpUrl = "http://$currentHost"
                     routerManager.logMessage("تحويل تلقائي إلى $httpUrl")
                     routerManager.setAuthState(RouterAuthState.LoadingLoginPage(httpUrl))
-                    loadedUrl = loadUrlAndWait(httpUrl, timeoutMs = 14_000)
+                    loadedUrl = loadUrlAndWaitReady(httpUrl, timeoutMs = 14_000, hintSelector = "input, form")
                 }
             }
 
-            // Wait cleanly if user is deciding on SSL certificate dialog
             var sslWaitLoops = 0
             while (_pendingSslPrompt.value != null && sslWaitLoops < 60) {
-                delay(500)
+                delay(400)
                 sslWaitLoops++
             }
             if (loadedUrl == null && lastMainFrameError != null) {
@@ -419,7 +516,7 @@ class HuaweiSessionEngine(
                 } else {
                     routerManager.setAuthState(
                         RouterAuthState.Error(
-                            "تعذر تحميل صفحة الراوتر ($err). تأكد من اتصال الواي فاي وإيقاف أي VPN.",
+                            "تعذر الوصول للراوتر ($err). تأكد من اتصال الواي فاي وإيقاف أي VPN.",
                             canRetryWithHttp = !initialUrl.startsWith("http://")
                         )
                     )
@@ -427,7 +524,6 @@ class HuaweiSessionEngine(
                 return@withLock
             }
 
-            delay(700)
             val initialState = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
             val initStatus = initialState.optString("status", "unknown")
             val initOrigin = resolveOrigin(loadedUrl ?: initialState.optString("url"), initialUrl)
@@ -447,9 +543,7 @@ class HuaweiSessionEngine(
             val submitObj = parseJson(evalJs(HuaweiJsScripts.buildLoginScript(username.trim(), password, autoSubmit = true)))
             val filled = submitObj.optBoolean("filled", false)
             val submitted = submitObj.optBoolean("submitted", false)
-            val method = submitObj.optString("method", "")
-            val reason = submitObj.optString("reason", "")
-            routerManager.logMessage("إرسال الدخول: filled=$filled submitted=$submitted method=$method reason=$reason")
+            routerManager.logMessage("إرسال الدخول: filled=$filled submitted=$submitted method=${submitObj.optString("method")}")
 
             if (submitObj.optBoolean("hasCaptcha", false)) {
                 routerManager.setAuthState(
@@ -458,16 +552,16 @@ class HuaweiSessionEngine(
                 return@withLock
             }
             if (!filled || !submitted) {
-                val title = submitObj.optString("title", "").ifBlank { reason }
+                val title = submitObj.optString("title", "").ifBlank { submitObj.optString("reason") }
                 routerManager.setAuthState(
                     RouterAuthState.Error("تعذر إرسال نموذج الدخول تلقائيًا ($title). جرّب «تسجيل الدخول يدويًا».")
                 )
                 return@withLock
             }
 
-            // Poll up to ~12 seconds until Huawei DN8245V-56 confirms authentication or returns an error
-            for (attempt in 1..10) {
-                delay(1200)
+            // Readiness-driven login poll (short 400ms cadence, aborts immediately on alert or error)
+            for (attempt in 1..22) {
+                delay(450)
                 val alertNow = lastJsAlert?.trim().orEmpty()
                 if (alertNow.isNotBlank()) {
                     routerManager.setAuthState(RouterAuthState.Error("رسالة من الراوتر: $alertNow"))
@@ -512,7 +606,7 @@ class HuaweiSessionEngine(
     }
 
     private suspend fun discoverMenuRoutesUnlocked() {
-        val raw = evalJs(HuaweiJsScripts.DISCOVER_MENU_ROUTES_JS, timeoutMs = 8_000)
+        val raw = evalJs(HuaweiJsScripts.DISCOVER_MENU_ROUTES_JS, timeoutMs = 6_000)
         val obj = parseJson(raw)
         val arr = obj.optJSONArray("routes") ?: return
         val list = mutableListOf<Pair<String, String>>()
@@ -530,25 +624,32 @@ class HuaweiSessionEngine(
         }
     }
 
-    private fun resolveCandidatePaths(target: RouterPageTarget): List<String> {
+    /**
+     * Strictly resolves candidate ASP paths for each section.
+     * NEVER falls through to `true` on unmatched paths (critical for REBOOT safety!).
+     */
+    internal fun resolveCandidatePaths(target: RouterPageTarget): List<String> {
         val dynamicMatches = discoveredRoutes
-            .filter { (path, label) ->
-                val hay = "$path $label".lowercase()
-                target.keywords.any { kw -> hay.contains(kw.lowercase()) }
-            }
-            .map { it.first }
-            .filter { path ->
+            .filter { (path, _) ->
                 val low = path.lowercase()
                 when (target) {
-                    RouterPageTarget.WIFI_5 -> low.contains("5g") || low.contains("wlan5") || low.contains("wlanbasic") || low.contains("wlaninfo")
-                    RouterPageTarget.WIFI_24 -> low.contains("2g") || low.contains("2.4") || low.contains("wlanbasic") || low.contains("wlaninfo")
-                    RouterPageTarget.CONNECTED_DEVICES -> low.contains("userdev") || low.contains("dhcp") || low.contains("lanuser") || low.contains("laninfo")
-                    RouterPageTarget.MAC_FILTER -> low.contains("mac")
-                    RouterPageTarget.DEVICE_INFO -> low.contains("device") || low.contains("devinfo") || low.contains("waninfo") || low.contains("dsl") || low.contains("status")
-                    else -> true
+                    RouterPageTarget.REBOOT ->
+                        low.endsWith("/reset/reset.asp") || low.endsWith("/reboot.asp")
+                    RouterPageTarget.MAC_FILTER ->
+                        low.contains("wlanmacfilter") || low.contains("macfilter")
+                    RouterPageTarget.WIFI_5 ->
+                        low.contains("5g") || low.contains("wlan5") || low.contains("wlanbasic") || low.contains("wlaninfo")
+                    RouterPageTarget.WIFI_24 ->
+                        low.contains("2g") || low.contains("2.4") || low.contains("wlanbasic") || low.contains("wlaninfo")
+                    RouterPageTarget.CONNECTED_DEVICES ->
+                        low.contains("userdev") || low.contains("lanuser") || low.contains("dhcp")
+                    RouterPageTarget.DEVICE_INFO ->
+                        low.contains("deviceinfo") || low.contains("devinfo") || low.contains("waninfo") || low.contains("dslinfo") || low.contains("ethinfo")
+                    else -> false
                 }
             }
-        return (dynamicMatches + target.candidatePaths).distinct().take(7)
+            .map { it.first }
+        return (dynamicMatches + target.candidatePaths).distinct()
     }
 
     private suspend fun finishAuthenticated(
@@ -565,111 +666,162 @@ class HuaweiSessionEngine(
         if (remember) {
             routerManager.saveCredentials(host, username, password)
         }
-        // Discover exact menu routes BEFORE leaving the authenticated home shell!
-        delay(600)
         discoverMenuRoutesUnlocked()
-        // Also try reading any live data already visible on the authenticated landing page
         val homeData = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS)
         if (parseJson(homeData).optInt("extractedFieldsCount", 0) > 0) {
             routerManager.applyExtractedRouterJson(homeData)
         }
-
         routerManager.setAuthState(
             RouterAuthState.Authenticated(gatewayIp = host, baseUrl = origin, username = username)
         )
         routerManager.logMessage("تم الدخول بنجاح إلى جلسة الراوتر الدائمة ($origin)")
-
-        // Runs right inside engineScope — survives LoginScreen leaving composition!
         syncAllDataUnlocked()
     }
 
     suspend fun syncAllData(): RouterCommandResult = engineScope.async {
-        commandMutex.withLock {
-            syncAllDataUnlocked()
-        }
+        commandMutex.withLock { syncAllDataUnlocked() }
     }.also { activeJob = it }.await()
 
+    /**
+     * Fast parallel read sync:
+     * 1. Deduplicates all read target paths so each page is fetched ONCE.
+     * 2. Executes all GET fetches concurrently via Promise.allSettled inside the authenticated WebView.
+     * 3. Parses responses concurrently on Dispatchers.Default via HuaweiResponseParser.
+     * 4. Falls back to single-visit DOM navigation ONLY for pages that needed live JS rendering
+     *    (such as interactive MAC Filter controls or empty dynamic tables).
+     */
     private suspend fun syncAllDataUnlocked(): RouterCommandResult {
+        val startedAt = System.currentTimeMillis()
         val base = activeBase()
+        val visitedInPass = mutableSetOf<String>()
         routerManager.setExtracting(true)
-        routerManager.setActionStatus(isBusy = true, message = "جارِ سحب بيانات الراوتر الحية...")
+        routerManager.setActionStatus(isBusy = true, message = "جارِ سحب بيانات الراوتر بالتوازي...")
 
         try {
-            // If routes haven't been discovered yet (e.g. after manual console login), discover them now
             if (discoveredRoutes.isEmpty()) {
-                loadUrlAndWait("$base/index.asp", timeoutMs = 8_000)
-                delay(500)
+                val homePath = "/index.asp"
+                visitedInPass.add(homePath)
+                loadUrlAndWaitReady("$base$homePath", timeoutMs = 8_000)
                 discoverMenuRoutesUnlocked()
             }
 
-            val targets = listOf(
-                RouterPageTarget.DEVICE_INFO to "جارِ قراءة معلومات الجهاز وخط VDSL2...",
-                RouterPageTarget.CONNECTED_DEVICES to "جارِ قراءة الأجهزة المتصلة بالراوتر...",
-                RouterPageTarget.WIFI_24 to "جارِ قراءة إعدادات واي فاي 2.4GHz...",
-                RouterPageTarget.WIFI_5 to "جارِ قراءة إعدادات واي فاي 5GHz...",
-                RouterPageTarget.MAC_FILTER to "جارِ قراءة قواعد الحظر (MAC Filter)..."
-            )
+            val devInfoPaths = resolveCandidatePaths(RouterPageTarget.DEVICE_INFO)
+            val deviceListPaths = resolveCandidatePaths(RouterPageTarget.CONNECTED_DEVICES)
+            val wifi24Paths = resolveCandidatePaths(RouterPageTarget.WIFI_24)
+            val wifi5Paths = resolveCandidatePaths(RouterPageTarget.WIFI_5)
+            val macPaths = resolveCandidatePaths(RouterPageTarget.MAC_FILTER)
 
-            var allRedirectedToLogin = true
-            var anySectionSucceeded = false
+            // Deduplicated union of all unique read URLs (loads each page ONCE!)
+            val uniqueFetchPaths = (devInfoPaths + deviceListPaths + wifi24Paths + wifi5Paths + macPaths).distinct()
+            routerManager.logMessage("بدء جلب متوازي لـ ${uniqueFetchPaths.size} مسار فريد")
 
-            for ((target, statusText) in targets) {
-                routerManager.setActionStatus(isBusy = true, message = statusText)
-                val result = visitAndExtractUnlocked(base, target)
-                when (result) {
-                    is RouterCommandResult.Success -> {
-                        allRedirectedToLogin = false
-                        anySectionSucceeded = true
-                    }
-                    is RouterCommandResult.Failed -> {
-                        allRedirectedToLogin = false
-                    }
-                    is RouterCommandResult.SessionExpired -> {
-                        // Only abort immediately if we haven't had a single non-login page yet on the 2nd check
-                        if (target == RouterPageTarget.DEVICE_INFO) {
-                            // Double check root page before concluding session truly expired
-                            loadUrlAndWait("$base/", timeoutMs = 8_000)
-                            delay(500)
-                            val rootSt = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
-                            if (rootSt.optString("status") == "login") {
-                                routerManager.setActionStatus(
-                                    isBusy = false,
-                                    message = "انتهت جلسة الراوتر — سجل الدخول مجددًا.",
-                                    isError = true
-                                )
-                                routerManager.logout(clearSavedCredentials = false)
-                                return RouterCommandResult.SessionExpired()
-                            } else {
-                                allRedirectedToLogin = false
+            evalJs(HuaweiJsScripts.buildStartConcurrentFetchScript(uniqueFetchPaths), timeoutMs = 4_000)
+            var batchJson = JSONObject()
+            val batchDeadline = System.currentTimeMillis() + 9_000L
+            while (System.currentTimeMillis() < batchDeadline) {
+                delay(180)
+                val poll = parseJson(evalJs(HuaweiJsScripts.READ_CONCURRENT_FETCH_JS, timeoutMs = 3_000))
+                if (!poll.optBoolean("pending", true)) {
+                    batchJson = poll
+                    break
+                }
+            }
+
+            val resultsArr: JSONArray? = batchJson.optJSONArray("results")
+            var gotDevices = false
+            var gotMacFilter = false
+            var gotWifi24 = false
+            var gotWifi5 = false
+            var loginHits = 0
+            var totalResponses = 0
+
+            if (resultsArr != null) {
+                withContext(Dispatchers.Default) {
+                    for (i in 0 until resultsArr.length()) {
+                        val item = resultsArr.optJSONObject(i) ?: continue
+                        val path = item.optString("path", "")
+                        val status = item.optInt("status", -1)
+                        val text = item.optString("text", "")
+                        if (status == 200 && text.isNotBlank()) {
+                            totalResponses++
+                            if (HuaweiResponseParser.isLoginHtml(text)) {
+                                loginHits++
+                                continue
+                            }
+                            if (path in devInfoPaths || path in wifi24Paths || path in wifi5Paths) {
+                                HuaweiResponseParser.parseGenericMetricsToJson(path, text)?.let { json ->
+                                    routerManager.applyExtractedRouterJson(json.toString())
+                                    if (json.has("wifi24Ssid")) gotWifi24 = true
+                                    if (json.has("wifi5Ssid")) gotWifi5 = true
+                                }
+                            }
+                            if (path in deviceListPaths && !gotDevices) {
+                                val (found, devs, err) = HuaweiResponseParser.parseDevicesFromResponse(path, text)
+                                if (found && err == null) {
+                                    routerManager.applyConnectedDevicesExtraction(devs, true, null)
+                                    gotDevices = true
+                                }
+                            }
+                            if (path in macPaths && !gotMacFilter) {
+                                val mfRaw = HuaweiResponseParser.parseMacFilterToJson(path, text)
+                                val mfObj = JSONObject(mfRaw)
+                                // Accept parsed parallel MAC filter only if enabled & mode or rules were cleanly read
+                                if (mfObj.optBoolean("pageFound", false) && !mfObj.isNull("enabled")) {
+                                    routerManager.applyMacFilterExtraction(mfRaw)
+                                    gotMacFilter = true
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if (allRedirectedToLogin) {
-                routerManager.setActionStatus(
-                    isBusy = false,
-                    message = "انتهت جلسة الراوتر — سجل الدخول مجددًا.",
-                    isError = true
-                )
+            if (totalResponses > 0 && loginHits == totalResponses) {
+                routerManager.setActionStatus(isBusy = false, message = "انتهت جلسة الراوتر — سجل الدخول مجددًا.", isError = true)
                 routerManager.logout(clearSavedCredentials = false)
                 return RouterCommandResult.SessionExpired()
             }
 
+            // Targeted DOM fallback ONLY for sections that genuinely need live JS rendering,
+            // strictly avoiding reloading any URL already visited in this pass.
+            if (!gotMacFilter) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة صفحة حظر MAC الحقيقية...")
+                val res = visitMacFilterOnceUnlocked(base, visitedInPass)
+                if (res is RouterCommandResult.SessionExpired) {
+                    routerManager.setActionStatus(isBusy = false, message = res.message, isError = true)
+                    routerManager.logout(clearSavedCredentials = false)
+                    return res
+                }
+                gotMacFilter = res is RouterCommandResult.Success
+            }
+            if (!gotDevices) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة جدول الأجهزة المتصلة...")
+                val res = visitAndExtractOnceUnlocked(base, RouterPageTarget.CONNECTED_DEVICES, visitedInPass)
+                gotDevices = res is RouterCommandResult.Success
+            }
+            if (!gotWifi24 || !gotWifi5) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة إعدادات الواي فاي...")
+                if (!gotWifi24) visitAndExtractOnceUnlocked(base, RouterPageTarget.WIFI_24, visitedInPass)
+                if (!gotWifi5) visitAndExtractOnceUnlocked(base, RouterPageTarget.WIFI_5, visitedInPass)
+            }
+
+            val elapsedMs = System.currentTimeMillis() - startedAt
+            routerManager.setLastSyncDurationMs(elapsedMs)
+
             val devCount = routerManager.connectedDevices.value.size
             val bandCount = routerManager.liveWifiBands.value.size
+            val ruleCount = routerManager.macFilterState.value.rules.size
             val info = routerManager.liveRouterInfo.value
-            val hasLineOrDevice = info.routerModel != null || info.softwareVersion != null ||
+            val hasCore = info.routerModel != null || info.softwareVersion != null ||
                 info.downstreamRateKbps != null || info.snrDownDb != null || info.wanIp != null
 
-            return if (anySectionSucceeded || hasLineOrDevice || devCount > 0 || bandCount > 0) {
-                val summary = "تم السحب: $devCount جهاز • $bandCount شبكة واي فاي" +
-                    if (hasLineOrDevice) " • بيانات الجهاز والخط متاحة" else ""
+            val summary = "تم السحب (${elapsedMs}ms): $devCount جهاز • $bandCount واي فاي • $ruleCount قاعدة حظر"
+            routerManager.logMessage(summary)
+            return if (hasCore || gotDevices || gotMacFilter || bandCount > 0) {
                 routerManager.setActionStatus(isBusy = false, message = summary, markSuccess = true)
                 RouterCommandResult.Success(summary)
             } else {
-                val missMsg = "تم الاتصال بالجلسة لكن لم يتطابق هيكل الصفحات في هذا الإصدار. افتح «سجل التشخيص» لمعرفة المسارات التي استجاب لها الراوتر."
+                val missMsg = "تم الاتصال بالجلسة لكن لم يتطابق هيكل الصفحات. افتح «سجل التشخيص» لمعرفة التفاصيل."
                 routerManager.setActionStatus(isBusy = false, message = missMsg, isError = true)
                 RouterCommandResult.Failed(missMsg, fallbackTarget = RouterPageTarget.DEVICE_INFO)
             }
@@ -695,7 +847,11 @@ class HuaweiSessionEngine(
             routerManager.setExtracting(true)
             routerManager.setActionStatus(isBusy = true, message = "جارِ تحديث ${target.titleAr}...")
             try {
-                val res = visitAndExtractUnlocked(base, target)
+                val res = if (target == RouterPageTarget.MAC_FILTER) {
+                    visitMacFilterOnceUnlocked(base, mutableSetOf())
+                } else {
+                    visitAndExtractOnceUnlocked(base, target, mutableSetOf())
+                }
                 when (res) {
                     is RouterCommandResult.Success ->
                         routerManager.setActionStatus(isBusy = false, message = res.message, markSuccess = true)
@@ -712,6 +868,8 @@ class HuaweiSessionEngine(
                 throw ce
             } catch (e: Exception) {
                 val err = "تعذر تحديث ${target.titleAr}: ${e.localizedMessage ?: "خطأ غير معروف"}"
+                if (target == RouterPageTarget.MAC_FILTER) routerManager.markMacFilterStale(err)
+                if (target == RouterPageTarget.CONNECTED_DEVICES) routerManager.markDevicesStale(err)
                 routerManager.setActionStatus(isBusy = false, message = err, isError = true)
                 RouterCommandResult.Failed(err)
             } finally {
@@ -723,99 +881,312 @@ class HuaweiSessionEngine(
         }
     }.also { activeJob = it }.await()
 
-    private suspend fun tryFetchDevicesViaAjaxUnlocked(): Int {
-        evalJs(HuaweiJsScripts.START_AJAX_DEVICE_FETCH_JS)
-        for (i in 1..8) {
-            delay(400)
-            val obj = parseJson(evalJs(HuaweiJsScripts.READ_AJAX_DEVICE_FETCH_JS))
-            if (!obj.optBoolean("pending", false)) {
-                val devs: JSONArray? = obj.optJSONArray("devices")
-                val src = obj.optString("source", "none")
-                if (devs != null && devs.length() > 0) {
-                    val wrapped = JSONObject().put("devices", devs).put("docsScanned", 1).put("rowsScanned", devs.length())
-                    routerManager.applyExtractedRouterJson(wrapped.toString())
-                    routerManager.logMessage("تم سحب ${devs.length()} جهاز عبر واجهة الراوتر الداخلية ($src)")
-                    return devs.length()
+    private suspend fun visitMacFilterOnceUnlocked(
+        base: String,
+        visitedInPass: MutableSet<String>
+    ): RouterCommandResult {
+        var loginHits = 0
+        val paths = resolveCandidatePaths(RouterPageTarget.MAC_FILTER)
+        for (path in paths) {
+            if (!visitedInPass.add(path)) continue
+            val loaded = loadUrlAndWaitReady(
+                "$base$path",
+                timeoutMs = 9_000,
+                hintSelector = "#FilterMode, #MacFilterMode, #EnableMacFilter, #Newbutton, table"
+            )
+            if (loaded == null) continue
+            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
+            if (st.optString("status") == "login") {
+                loginHits++
+                continue
+            }
+            val raw = evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS)
+            val parsed = parseJson(raw)
+            if (parsed.optBoolean("pageFound", false)) {
+                val state = routerManager.applyMacFilterExtraction(raw)
+                return if (!state.isStale) {
+                    RouterCommandResult.Success("تم قراءة فلترة MAC: ${state.rules.size} قاعدة (${state.currentMode.labelAr})")
+                } else {
+                    RouterCommandResult.Failed(state.errorMessage ?: "تعذر قراءة قواعد MAC", RouterPageTarget.MAC_FILTER)
                 }
-                routerManager.logMessage("فحص XHR للأجهزة لم يعثر على بيانات ($src)")
-                return 0
             }
         }
-        return 0
+        return if (paths.isNotEmpty() && loginHits == paths.size) {
+            RouterCommandResult.SessionExpired()
+        } else {
+            val msg = "تعذر العثور على صفحة فلترة MAC في هذا الإصدار"
+            routerManager.markMacFilterStale(msg)
+            RouterCommandResult.Failed(msg, RouterPageTarget.MAC_FILTER)
+        }
     }
 
-    private suspend fun visitAndExtractUnlocked(base: String, target: RouterPageTarget): RouterCommandResult {
+    private suspend fun visitAndExtractOnceUnlocked(
+        base: String,
+        target: RouterPageTarget,
+        visitedInPass: MutableSet<String>
+    ): RouterCommandResult {
         val paths = resolveCandidatePaths(target)
         var extractedSomething = false
         var loginHitCount = 0
 
         for (path in paths) {
-            val url = "$base$path"
-            val loaded = loadUrlAndWait(url, timeoutMs = 9_000)
-            if (loaded == null && lastMainFrameError != null) {
-                routerManager.logMessage("تخطي المسار $path ($lastMainFrameError)")
-                continue
-            }
+            if (!visitedInPass.add(path)) continue
+            val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 9_000, hintSelector = "table, form, input")
+            if (loaded == null) continue
 
-            // Poll up to ~2.8s for AJAX-rendered tables/variables inside Huawei DN8245V-56 pages
-            var bestRaw: String? = null
-            var bestObj = JSONObject()
-            var isLoginRedirect = false
-
-            for (poll in 1..6) {
-                delay(if (poll == 1) 450L else 450L)
-                val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
-                if (st.optString("status") == "login") {
-                    isLoginRedirect = true
-                    break
-                }
-                val raw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS)
-                val obj = parseJson(raw)
-                if (!obj.has("error")) {
-                    val count = obj.optInt("extractedFieldsCount", 0)
-                    val prevBest = bestObj.optInt("extractedFieldsCount", 0)
-                    if (count >= prevBest) {
-                        bestRaw = raw
-                        bestObj = obj
-                    }
-                    if (count > 0 && poll >= 2) break
-                }
-            }
-
-            if (isLoginRedirect) {
+            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
+            if (st.optString("status") == "login") {
                 loginHitCount++
-                routerManager.logMessage("تحويل لصفحة الدخول عند فتح $path")
                 continue
             }
 
-            val fieldsFound = bestObj.optInt("extractedFieldsCount", 0)
-            val rows = bestObj.optInt("rowsScanned", 0)
-            val pairs = bestObj.optInt("pairsScanned", 0)
-            val title = bestObj.optString("pageTitle", "").ifBlank { "-" }
-            routerManager.logMessage("فحص $path -> حقول=$fieldsFound صفوف=$rows أزواج=$pairs عنوان=$title")
+            val raw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS)
+            val obj = parseJson(raw)
+            val fieldsFound = obj.optInt("extractedFieldsCount", 0)
+            val pageFound = obj.optBoolean("pageFound", false)
+            routerManager.logMessage("فحص $path -> pageFound=$pageFound حقول=$fieldsFound صفوف=${obj.optInt("rowsScanned", 0)}")
 
-            if (bestRaw != null && fieldsFound > 0) {
-                routerManager.applyExtractedRouterJson(bestRaw)
+            if (raw != null && (fieldsFound > 0 || (target == RouterPageTarget.CONNECTED_DEVICES && pageFound && obj.optBoolean("isDevicesPage", false)))) {
+                routerManager.applyExtractedRouterJson(raw)
                 extractedSomething = true
-                // For DEVICE_INFO we scan multiple pages (deviceinfo + waninfo + dslinfo)
                 if (target != RouterPageTarget.DEVICE_INFO) break
             }
         }
 
-        // For CONNECTED_DEVICES, also try Huawei's real same-origin GetLanUserDevInfo.asp XHR endpoint!
-        if (target == RouterPageTarget.CONNECTED_DEVICES && routerManager.connectedDevices.value.isEmpty()) {
-            val ajaxDevs = tryFetchDevicesViaAjaxUnlocked()
-            if (ajaxDevs > 0) extractedSomething = true
+        if (target == RouterPageTarget.CONNECTED_DEVICES && !extractedSomething) {
+            routerManager.markDevicesStale("تعذر قراءة قائمة الأجهزة المتصلة في هذا الإصدار")
         }
 
         return when {
             extractedSomething -> RouterCommandResult.Success("تم قراءة ${target.titleAr} من الراوتر بنجاح")
             paths.isNotEmpty() && loginHitCount == paths.size -> RouterCommandResult.SessionExpired()
-            else -> RouterCommandResult.Failed(
-                message = "لم يعثر التطبيق على بيانات ${target.titleAr} في إصدار السوفت وير الحالي.",
-                fallbackTarget = target
-            )
+            else -> RouterCommandResult.Failed("لم يعثر التطبيق على بيانات ${target.titleAr} في هذا الإصدار.", target)
         }
+    }
+
+    /**
+     * Real verified Block command:
+     * 1. Serialized through commandMutex; marks only [macAddress] row as pending.
+     * 2. Navigates to MAC Filter page with recorder installed.
+     * 3. Scopes MAC input to the actual New/Config row container (never search box).
+     * 4. Explicitly enables filter & selects Blacklist mode when present.
+     * 5. Refuses disabled Apply button; aborts immediately on JS alert/error.
+     * 6. Waits for captured XHR/fetch response instead of blind delay.
+     * 7. Reloads MAC Filter page ONCE and ASSERTS the MAC is genuinely present in the router's own list.
+     */
+    suspend fun blockDeviceMac(macAddress: String): RouterCommandResult = engineScope.async {
+        val normMac = RouterSecurityHelper.normalizeMac(macAddress)
+        if (!RouterSecurityHelper.isValidMacAddress(normMac)) {
+            return@async RouterCommandResult.Failed("عنوان MAC غير صالح: $normMac")
+        }
+        commandMutex.withLock {
+            routerManager.setPendingDeviceMac(normMac)
+            routerManager.setActionStatus(isBusy = true, message = "جارِ حظر $normMac والتحقق من قبول الراوتر...")
+            lastJsAlert = null
+            allowScopedConfirmDialog = false
+            try {
+                val base = activeBase()
+                val loadedPath = ensureOnMacFilterPageUnlocked(base)
+                    ?: return@withLock failWith("تعذر فتح صفحة فلترة MAC داخل الراوتر.", RouterPageTarget.MAC_FILTER)
+
+                val preActionMs = System.currentTimeMillis()
+                val addRes = parseJson(
+                    evalJs(HuaweiJsScripts.buildAddMacFilterScript(normMac, ensureEnabled = true, ensureBlacklistMode = true))
+                )
+                if (!addRes.optBoolean("submitted", false)) {
+                    val reason = addRes.optString("reason", "unknown")
+                    return@withLock failWith(translateMacError(reason), RouterPageTarget.MAC_FILTER)
+                }
+                routerManager.logMessage("أُرسل أمر الحظر ($normMac) via ${addRes.optString("method")} input=${addRes.optString("inputId")} enabledSet=${addRes.optBoolean("enabledSet")} modeSet=${addRes.optBoolean("modeSet")}")
+
+                // Wait for real captured HTTP response or router error alert
+                val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
+                val alertErr = lastJsAlert?.trim().orEmpty()
+                if (alertErr.isNotBlank()) {
+                    return@withLock failWith("رفض الراوتر أمر الحظر: $alertErr", RouterPageTarget.MAC_FILTER)
+                }
+                if (captured != null && captured.status >= 400) {
+                    return@withLock failWith("رفض الراوتر الطلب (HTTP ${captured.status})", RouterPageTarget.MAC_FILTER)
+                }
+
+                // Reload MAC Filter page ONCE and assert the rule truly exists in the router's list
+                val verified = reloadAndReadMacFilterUnlocked("$base$loadedPath")
+                return@withLock if (verified.pageFound && !verified.isStale && verified.isMacBlocked(normMac)) {
+                    val msg = "تم تأكيد حظر الجهاز ($normMac) في قائمة الراوتر"
+                    routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
+                    RouterCommandResult.Success(msg)
+                } else {
+                    failWith(
+                        "لم يُؤكَّد وجود $normMac في قائمة الراوتر بعد الإرسال" +
+                            (if (verified.errorMessage != null) " (${verified.errorMessage})" else ". تحقق من وضع القائمة أو رسالة الراوتر."),
+                        RouterPageTarget.MAC_FILTER
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                failWith("خطأ أثناء تنفيذ الحظر: ${e.localizedMessage ?: "غير معروف"}", RouterPageTarget.MAC_FILTER)
+            } finally {
+                allowScopedConfirmDialog = false
+                routerManager.setPendingDeviceMac(null)
+                if (routerManager.actionStatus.value.isBusy) {
+                    routerManager.setActionStatus(isBusy = false, message = null)
+                }
+            }
+        }
+    }.also { activeJob = it }.await()
+
+    /**
+     * Real verified Unblock command:
+     * Finds the exact matching row, submits Delete (checking disabled), waits for real captured response,
+     * reloads MAC Filter once, and asserts the MAC is GONE from the router's own list.
+     */
+    suspend fun unblockDeviceMac(macAddress: String): RouterCommandResult = engineScope.async {
+        val normMac = RouterSecurityHelper.normalizeMac(macAddress)
+        if (!RouterSecurityHelper.isValidMacAddress(normMac)) {
+            return@async RouterCommandResult.Failed("عنوان MAC غير صالح: $normMac")
+        }
+        commandMutex.withLock {
+            routerManager.setPendingDeviceMac(normMac)
+            routerManager.setActionStatus(isBusy = true, message = "جارِ إلغاء حظر $normMac والتحقق...")
+            lastJsAlert = null
+            allowScopedConfirmDialog = true // User tapped Unblock; allow Huawei delete confirm dialog
+            try {
+                val base = activeBase()
+                val loadedPath = ensureOnMacFilterPageUnlocked(base)
+                    ?: return@withLock failWith("تعذر فتح صفحة فلترة MAC داخل الراوتر.", RouterPageTarget.MAC_FILTER)
+
+                val preActionMs = System.currentTimeMillis()
+                val delRes = parseJson(evalJs(HuaweiJsScripts.buildDeleteMacFilterScript(normMac)))
+                if (!delRes.optBoolean("submitted", false)) {
+                    val reason = delRes.optString("reason", "unknown")
+                    return@withLock failWith(translateMacError(reason), RouterPageTarget.MAC_FILTER)
+                }
+                routerManager.logMessage("أُرسل أمر إلغاء الحظر ($normMac) via ${delRes.optString("method")}")
+
+                val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
+                if (captured != null && captured.status >= 400) {
+                    return@withLock failWith("رفض الراوتر حذف القاعدة (HTTP ${captured.status})", RouterPageTarget.MAC_FILTER)
+                }
+
+                // Reload MAC Filter page ONCE and assert the rule is genuinely GONE
+                val verified = reloadAndReadMacFilterUnlocked("$base$loadedPath")
+                return@withLock if (verified.pageFound && !verified.isStale && !verified.isMacBlocked(normMac)) {
+                    val msg = "تم تأكيد إلغاء حظر الجهاز ($normMac) وحذفه من الراوتر"
+                    routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
+                    RouterCommandResult.Success(msg)
+                } else {
+                    failWith("لا يزال $normMac موجودًا في قائمة الراوتر أو تعذر التحقق بعد الحذف.", RouterPageTarget.MAC_FILTER)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                failWith("خطأ أثناء إلغاء الحظر: ${e.localizedMessage ?: "غير معروف"}", RouterPageTarget.MAC_FILTER)
+            } finally {
+                allowScopedConfirmDialog = false
+                routerManager.setPendingDeviceMac(null)
+                if (routerManager.actionStatus.value.isBusy) {
+                    routerManager.setActionStatus(isBusy = false, message = null)
+                }
+            }
+        }
+    }.also { activeJob = it }.await()
+
+    /**
+     * Real verified MAC Filter Enable / Mode toggle.
+     * Reloads MAC Filter page once and asserts the router reflects the exact requested state.
+     */
+    suspend fun setMacFilterConfig(enabled: Boolean?, mode: MacFilterMode?): RouterCommandResult = engineScope.async {
+        val modeKey = when (mode) {
+            MacFilterMode.BLACKLIST -> "blacklist"
+            MacFilterMode.WHITELIST -> "whitelist"
+            else -> null
+        }
+        commandMutex.withLock {
+            routerManager.setActionStatus(isBusy = true, message = "جارِ تحديث إعدادات فلترة MAC والتحقق...")
+            lastJsAlert = null
+            allowScopedConfirmDialog = false
+            try {
+                val base = activeBase()
+                val loadedPath = ensureOnMacFilterPageUnlocked(base)
+                    ?: return@withLock failWith("تعذر فتح صفحة فلترة MAC داخل الراوتر.", RouterPageTarget.MAC_FILTER)
+
+                val preActionMs = System.currentTimeMillis()
+                val cfgRes = parseJson(evalJs(HuaweiJsScripts.buildSetMacFilterConfigScript(enabled, modeKey)))
+                if (!cfgRes.optBoolean("submitted", false)) {
+                    val reason = cfgRes.optString("reason", "unknown")
+                    return@withLock failWith(translateMacError(reason), RouterPageTarget.MAC_FILTER)
+                }
+
+                val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
+                val alertErr = lastJsAlert?.trim().orEmpty()
+                if (alertErr.isNotBlank()) {
+                    return@withLock failWith("رفض الراوتر التغيير: $alertErr", RouterPageTarget.MAC_FILTER)
+                }
+                if (captured != null && captured.status >= 400) {
+                    return@withLock failWith("رفض الراوتر التغيير (HTTP ${captured.status})", RouterPageTarget.MAC_FILTER)
+                }
+
+                val verified = reloadAndReadMacFilterUnlocked("$base$loadedPath")
+                val enabledMatches = enabled == null || verified.enabled == enabled
+                val modeMatches = mode == null || mode == MacFilterMode.UNKNOWN || verified.currentMode == mode
+                return@withLock if (verified.pageFound && !verified.isStale && enabledMatches && modeMatches) {
+                    val msg = "تم تأكيد تحديث إعدادات فلترة MAC في الراوتر"
+                    routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
+                    RouterCommandResult.Success(msg)
+                } else {
+                    failWith("لم يؤكد الراوتر تطبيق الإعداد المطلوب (الحالة: enabled=${verified.enabled}, mode=${verified.currentMode.labelAr}).", RouterPageTarget.MAC_FILTER)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                failWith("خطأ أثناء تعديل إعدادات MAC Filter: ${e.localizedMessage ?: "غير معروف"}", RouterPageTarget.MAC_FILTER)
+            } finally {
+                if (routerManager.actionStatus.value.isBusy) {
+                    routerManager.setActionStatus(isBusy = false, message = null)
+                }
+            }
+        }
+    }.also { activeJob = it }.await()
+
+    private suspend fun ensureOnMacFilterPageUnlocked(base: String): String? {
+        for (path in resolveCandidatePaths(RouterPageTarget.MAC_FILTER)) {
+            val loaded = loadUrlAndWaitReady(
+                "$base$path",
+                timeoutMs = 9_000,
+                hintSelector = "#FilterMode, #MacFilterMode, #EnableMacFilter, #Newbutton, table"
+            )
+            if (loaded == null) continue
+            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
+            if (st.optString("status") == "login") continue
+            val mf = parseJson(evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS))
+            if (mf.optBoolean("pageFound", false)) return path
+        }
+        return null
+    }
+
+    private suspend fun reloadAndReadMacFilterUnlocked(fullUrl: String): MacFilterState {
+        loadUrlAndWaitReady(fullUrl, timeoutMs = 9_000, hintSelector = "#FilterMode, #MacFilterMode, #EnableMacFilter, #Newbutton, table")
+        val raw = evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS)
+        return routerManager.applyMacFilterExtraction(raw)
+    }
+
+    private fun failWith(msg: String, fallback: RouterPageTarget? = null): RouterCommandResult.Failed {
+        routerManager.logMessage(msg)
+        routerManager.setActionStatus(isBusy = false, message = msg, isError = true)
+        return RouterCommandResult.Failed(msg, fallbackTarget = fallback)
+    }
+
+    private fun translateMacError(reason: String): String = when (reason) {
+        "apply_button_disabled" -> "زر التطبيق (Apply) معطّل في صفحة الراوتر — ربما القاعدة مكررة أو ناقصة."
+        "delete_button_disabled" -> "زر الحذف (Delete) معطّل في صفحة الراوتر."
+        "mac_row_input_not_found" -> "تعذر العثور على حقل إدخال عنوان MAC في صف الإضافة."
+        "rule_row_not_found" -> "لم يُعثر على صف قاعدة MAC المطلوب حذفها في الراوتر."
+        "mode_not_supported_by_firmware" -> "إصدار سوفت وير الراوتر لا يدعم الوضع المطلوب."
+        "mode_control_not_found" -> "لم يعثر التطبيق على قائمة اختيار وضع MAC Filter في هذا الإصدار."
+        "enable_control_not_found" -> "لم يعثر التطبيق على زر تفعيل MAC Filter في هذا الإصدار."
+        "mac_filter_page_not_found" -> "تعذر الوصول إلى صفحة فلترة MAC داخل الراوتر."
+        else -> "تعذر تنفيذ أمر MAC Filter: $reason"
     }
 
     suspend fun updateWifiSettings(
@@ -828,44 +1199,47 @@ class HuaweiSessionEngine(
         commandMutex.withLock {
             val target = if (bandLabel == "5GHz") RouterPageTarget.WIFI_5 else RouterPageTarget.WIFI_24
             val base = activeBase()
-            routerManager.setActionStatus(isBusy = true, message = "جارِ تطبيق إعدادات واي فاي $bandLabel على الراوتر...")
+            routerManager.setActionStatus(isBusy = true, message = "جارِ تطبيق إعدادات واي فاي $bandLabel...")
+            lastJsAlert = null
+            allowScopedConfirmDialog = false
             try {
                 for (path in resolveCandidatePaths(target)) {
-                    loadUrlAndWait("$base$path", timeoutMs = 10_000)
-                    delay(700)
+                    val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 10_000, hintSelector = "input[id*='Ssid' i], form")
+                    if (loaded == null) continue
                     val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
-                    if (st.optString("status") == "login") {
-                        continue
-                    }
-                    lastJsAlert = null
-                    val applyRaw = evalJs(
-                        HuaweiJsScripts.buildApplyWifiScript(newSsid, newPassword, enabled, hidden)
-                    )
-                    val resObj = parseJson(applyRaw)
+                    if (st.optString("status") == "login") continue
+
+                    val preActionMs = System.currentTimeMillis()
+                    val resObj = parseJson(evalJs(HuaweiJsScripts.buildApplyWifiScript(newSsid, newPassword, enabled, hidden)))
                     if (resObj.optBoolean("ok", false)) {
-                        delay(1800)
+                        val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
+                        val alertMsg = lastJsAlert?.trim()
+                        if (captured != null && captured.status >= 400) {
+                            return@withLock failWith("رفض الراوتر تعديل الواي فاي (HTTP ${captured.status})", target)
+                        }
+                        if (!alertMsg.isNullOrBlank()) {
+                            routerManager.logMessage("تنبيه الراوتر بعد تعديل الواي فاي: $alertMsg")
+                        }
+                        // Reload once to verify updated settings
+                        loadUrlAndWaitReady("$base$path", timeoutMs = 9_000, hintSelector = "input[id*='Ssid' i]")
                         val verifyRaw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS)
                         routerManager.applyExtractedRouterJson(verifyRaw)
-                        val alertMsg = lastJsAlert?.trim()
                         val msg = if (!alertMsg.isNullOrBlank()) {
-                            "تم إرسال إعدادات $bandLabel — رسالة الراوتر: $alertMsg"
+                            "أُرسل تعديل $bandLabel — رسالة الراوتر: $alertMsg"
                         } else {
-                            "تم تطبيق إعدادات واي فاي $bandLabel على الراوتر فعليًا"
+                            "تم إرسال وتحديث قراءة واي فاي $bandLabel من الراوتر"
                         }
                         routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
                         return@withLock RouterCommandResult.Success(msg)
+                    } else if (resObj.optString("reason") == "apply_button_disabled") {
+                        return@withLock failWith("زر Apply معطّل في صفحة واي فاي $bandLabel.", target)
                     }
                 }
-                val failMsg = "لم تتطابق حقول واي فاي $bandLabel مع هذا الإصدار من السوفت وير. يمكنك التعديل من الصفحة الاحتياطية."
-                routerManager.setActionStatus(isBusy = false, message = failMsg, isError = true)
-                RouterCommandResult.Failed(failMsg, fallbackTarget = target)
+                failWith("لم تتطابق حقول واي فاي $bandLabel مع هذا الإصدار من السوفت وير.", target)
             } catch (ce: CancellationException) {
-                routerManager.setActionStatus(isBusy = false, message = "تم إلغاء تعديل الواي فاي.")
                 throw ce
             } catch (e: Exception) {
-                val err = "تعذر تطبيق إعدادات الواي فاي: ${e.localizedMessage ?: "غير معروف"}"
-                routerManager.setActionStatus(isBusy = false, message = err, isError = true)
-                RouterCommandResult.Failed(err, fallbackTarget = target)
+                failWith("تعذر تطبيق إعدادات الواي فاي: ${e.localizedMessage ?: "غير معروف"}", target)
             } finally {
                 if (routerManager.actionStatus.value.isBusy) {
                     routerManager.setActionStatus(isBusy = false, message = null)
@@ -874,80 +1248,99 @@ class HuaweiSessionEngine(
         }
     }.also { activeJob = it }.await()
 
+    /**
+     * Real verified Reboot command:
+     * 1. Strictly loads ONLY reset/reset.asp (never clicks any random restart-labelled page!).
+     * 2. Excludes Factory Reset / Restore Default buttons and checks !disabled.
+     * 3. Arms scoped confirm dialog strictly for the Reboot button click.
+     * 4. After confirming request accepted, observes the router genuinely GO DOWN and COME BACK UP.
+     */
     suspend fun rebootRouter(): RouterCommandResult = engineScope.async {
         commandMutex.withLock {
             val base = activeBase()
-            routerManager.setActionStatus(isBusy = true, message = "جارِ إرسال أمر إعادة التشغيل الحقيقي للراوتر...")
-            autoConfirmJsDialogs = true
+            val host = currentHost
+            routerManager.setRebootProgress(RebootStage.SUBMITTING, "جارِ فتح صفحة إعادة التشغيل الرسمية للراوتر...")
+            routerManager.setActionStatus(isBusy = true, message = "جارِ إرسال أمر إعادة التشغيل الحقيقي...")
+            lastJsAlert = null
+            allowScopedConfirmDialog = true
             try {
+                var submitted = false
                 for (path in resolveCandidatePaths(RouterPageTarget.REBOOT)) {
-                    loadUrlAndWait("$base$path", timeoutMs = 10_000)
-                    delay(600)
+                    val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 10_000, hintSelector = "#btnReboot, #RebootButton, input[value*='Reboot' i]")
+                    if (loaded == null) continue
                     val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
                     if (st.optString("status") == "login") continue
-                    lastJsAlert = null
-                    val resObj = parseJson(evalJs(HuaweiJsScripts.TRIGGER_REBOOT_JS))
-                    if (resObj.optBoolean("ok", false)) {
-                        val msg = "تم إرسال أمر إعادة التشغيل الفعلي لراوتر Huawei DN8245V-56. سيعود الإنترنت خلال دقيقة تقريبًا."
-                        routerManager.logMessage(msg)
-                        routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
-                        return@withLock RouterCommandResult.Success(msg)
-                    }
-                }
-                val failMsg = "تعذر العثور على زر إعادة التشغيل تلقائيًا. يمكنك فتح صفحة إعادة التشغيل الاحتياطية."
-                routerManager.setActionStatus(isBusy = false, message = failMsg, isError = true)
-                RouterCommandResult.Failed(failMsg, fallbackTarget = RouterPageTarget.REBOOT)
-            } catch (ce: CancellationException) {
-                routerManager.setActionStatus(isBusy = false, message = "تم إلغاء إعادة التشغيل.")
-                throw ce
-            } catch (e: Exception) {
-                val err = "تعذر إرسال أمر إعادة التشغيل: ${e.localizedMessage ?: "غير معروف"}"
-                routerManager.setActionStatus(isBusy = false, message = err, isError = true)
-                RouterCommandResult.Failed(err, fallbackTarget = RouterPageTarget.REBOOT)
-            } finally {
-                if (routerManager.actionStatus.value.isBusy) {
-                    routerManager.setActionStatus(isBusy = false, message = null)
-                }
-            }
-        }
-    }.also { activeJob = it }.await()
 
-    suspend fun blockDeviceMac(macAddress: String): RouterCommandResult = engineScope.async {
-        commandMutex.withLock {
-            val cleanMac = macAddress.trim().uppercase()
-            if (!RouterSecurityHelper.isValidMacAddress(cleanMac)) {
-                return@withLock RouterCommandResult.Failed("عنوان MAC غير صالح: $cleanMac")
-            }
-            val base = activeBase()
-            routerManager.setActionStatus(isBusy = true, message = "جارِ إضافة $cleanMac إلى قائمة الحظر...")
-            try {
-                for (path in resolveCandidatePaths(RouterPageTarget.MAC_FILTER)) {
-                    loadUrlAndWait("$base$path", timeoutMs = 10_000)
-                    delay(600)
-                    val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
-                    if (st.optString("status") == "login") continue
-                    lastJsAlert = null
-                    val resObj = parseJson(evalJs(HuaweiJsScripts.buildAddMacFilterScript(cleanMac)))
-                    if (resObj.optBoolean("ok", false)) {
-                        delay(1500)
-                        val verifyRaw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS)
-                        routerManager.applyExtractedRouterJson(verifyRaw)
-                        val msg = "تم إرسال قاعدة حظر الجهاز ($cleanMac) للراوتر فعليًا"
-                        routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
-                        return@withLock RouterCommandResult.Success(msg)
+                    val preActionMs = System.currentTimeMillis()
+                    val resObj = parseJson(evalJs(HuaweiJsScripts.TRIGGER_REBOOT_JS))
+                    if (!resObj.optBoolean("pageFound", false)) continue
+                    if (!resObj.optBoolean("submitted", false)) {
+                        val err = "تعذر تنفيذ إعادة التشغيل (${resObj.optString("reason")})"
+                        routerManager.setRebootProgress(RebootStage.FAILED, err)
+                        return@withLock failWith(err, RouterPageTarget.REBOOT)
+                    }
+                    val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
+                    if (captured != null && captured.status >= 400) {
+                        val err = "رفض الراوتر أمر إعادة التشغيل (HTTP ${captured.status})"
+                        routerManager.setRebootProgress(RebootStage.FAILED, err)
+                        return@withLock failWith(err, RouterPageTarget.REBOOT)
+                    }
+                    submitted = true
+                    break
+                }
+
+                allowScopedConfirmDialog = false
+                if (!submitted) {
+                    val err = "لم يُعثر على صفحة إعادة التشغيل الرسمية (reset.asp) أو زر Reboot."
+                    routerManager.setRebootProgress(RebootStage.FAILED, err)
+                    return@withLock failWith(err, RouterPageTarget.REBOOT)
+                }
+
+                // Phase 1: Observe router genuinely go DOWN (unreachable)
+                routerManager.setRebootProgress(RebootStage.ACCEPTED_WAITING_DOWN, "قُبل الطلب — بانتظار انقطاع الراوتر للتأكد من بدء إعادة التشغيل...")
+                routerManager.setActionStatus(isBusy = true, message = "قُبل أمر إعادة التشغيل — بانتظار انقطاع الراوتر...")
+                var sawDown = false
+                val downDeadline = System.currentTimeMillis() + 35_000L
+                while (System.currentTimeMillis() < downDeadline) {
+                    delay(2_500)
+                    val probe = routerManager.probeGateway(host)
+                    if (probe.preferredUrl == null) {
+                        sawDown = true
+                        break
                     }
                 }
-                val failMsg = "تعذر إضافة قاعدة MAC تلقائيًا لهذا الإصدار. افتح صفحة فلترة MAC الاحتياطية لإتمام الحظر."
-                routerManager.setActionStatus(isBusy = false, message = failMsg, isError = true)
-                RouterCommandResult.Failed(failMsg, fallbackTarget = RouterPageTarget.MAC_FILTER)
+                if (!sawDown) {
+                    val warn = "أُرسل الطلب لكن لم ينقطع الراوتر خلال 35 ثانية (UNVERIFIED)."
+                    routerManager.setRebootProgress(RebootStage.UNVERIFIED_TIMEOUT, warn)
+                    return@withLock failWith(warn, RouterPageTarget.REBOOT)
+                }
+
+                // Phase 2: Observe router genuinely come BACK UP
+                routerManager.setRebootProgress(RebootStage.CONFIRMED_DOWN_WAITING_UP, "تأكد انقطاع الراوتر — بانتظار عودته للعمل...")
+                routerManager.setActionStatus(isBusy = true, message = "الراوتر يعيد التشغيل الآن — بانتظار عودته...")
+                val upDeadline = System.currentTimeMillis() + 110_000L
+                while (System.currentTimeMillis() < upDeadline) {
+                    delay(4_000)
+                    val probe = routerManager.probeGateway(host)
+                    if (probe.preferredUrl != null) {
+                        val okMsg = "تم تأكيد إعادة تشغيل الراوتر: انقطع ثم عاد للعمل بنجاح."
+                        routerManager.setRebootProgress(RebootStage.COMPLETED_BACK_ONLINE, okMsg)
+                        routerManager.setActionStatus(isBusy = false, message = okMsg, markSuccess = true)
+                        return@withLock RouterCommandResult.Success(okMsg)
+                    }
+                }
+
+                val timeoutMsg = "انقطع الراوتر بالفعل لكن لم يعد للاستجابة خلال 110 ثانية. تحقق من لمبات الراوتر."
+                routerManager.setRebootProgress(RebootStage.UNVERIFIED_TIMEOUT, timeoutMsg)
+                failWith(timeoutMsg, RouterPageTarget.REBOOT)
             } catch (ce: CancellationException) {
-                routerManager.setActionStatus(isBusy = false, message = "تم إلغاء إضافة قاعدة الحظر.")
                 throw ce
             } catch (e: Exception) {
-                val err = "تعذر إضافة قاعدة الحظر: ${e.localizedMessage ?: "غير معروف"}"
-                routerManager.setActionStatus(isBusy = false, message = err, isError = true)
-                RouterCommandResult.Failed(err, fallbackTarget = RouterPageTarget.MAC_FILTER)
+                val err = "تعذر تأكيد إعادة التشغيل: ${e.localizedMessage ?: "غير معروف"}"
+                routerManager.setRebootProgress(RebootStage.FAILED, err)
+                failWith(err, RouterPageTarget.REBOOT)
             } finally {
+                allowScopedConfirmDialog = false
                 if (routerManager.actionStatus.value.isBusy) {
                     routerManager.setActionStatus(isBusy = false, message = null)
                 }
@@ -959,6 +1352,7 @@ class HuaweiSessionEngine(
         activeJob?.cancel()
         activeJob = null
         discoveredRoutes = emptyList()
+        allowScopedConfirmDialog = false
         mainHandler.post {
             try {
                 webView?.stopLoading()

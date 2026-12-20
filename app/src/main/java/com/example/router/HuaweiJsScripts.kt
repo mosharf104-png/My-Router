@@ -54,7 +54,182 @@ object HuaweiJsScripts {
             el.dispatchEvent(new win.Event('change', { bubbles: true }));
             el.dispatchEvent(new win.Event('blur', { bubbles: true }));
         }
+        function __normMac(m) {
+            return String(m || '').trim().toUpperCase().replace(/-/g, ':');
+        }
+        function __isBtnEnabled(btn, win) {
+            if (!btn) return false;
+            if (btn.disabled === true || btn.hasAttribute('disabled')) return false;
+            var aria = (btn.getAttribute('aria-disabled') || '').toLowerCase();
+            if (aria === 'true') return false;
+            var w = win || btn.ownerDocument.defaultView || window;
+            var st = w.getComputedStyle(btn);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return false;
+            return true;
+        }
+        function __redactText(s) {
+            if (!s) return '';
+            var out = String(s);
+            out = out.replace(/(password|passwd|pwd|pass|psk|wpapsk|token|onttoken|x\.x_hw_token|cookie|authorization|secret|sessionid)=([^&\s"'\}\],]*)/gi, '$1=[REDACTED]');
+            out = out.replace(/"(password|passwd|pwd|pass|psk|wpapsk|token|onttoken|cookie|authorization|secret)"\s*:\s*"[^"]*"/gi, '"$1":"[REDACTED]"');
+            return out.substring(0, 1200);
+        }
     """
+
+    /**
+     * Installs an idempotent XHR + fetch recorder across the main window and same-origin iframes.
+     * Captures method, URL, redacted body, HTTP status, and redacted response preview and forwards
+     * them to the native WeRouterRecorder @JavascriptInterface.
+     */
+    val INSTALL_COMMAND_RECORDER_JS: String = """
+        (function() {
+            try {
+                $SHARED_DOM_HELPERS
+                var wins = [];
+                __gatherWins(window, wins, 0);
+                function emit(kind, method, url, body, status, respText) {
+                    try {
+                        if (window.WeRouterRecorder && typeof window.WeRouterRecorder.onNetworkEvent === 'function') {
+                            window.WeRouterRecorder.onNetworkEvent(JSON.stringify({
+                                kind: kind,
+                                method: String(method || 'GET').toUpperCase(),
+                                url: __redactText(url || ''),
+                                body: __redactText(body || ''),
+                                status: Number(status || 0),
+                                responsePreview: __redactText(respText || ''),
+                                timestampMs: Date.now()
+                            }));
+                        }
+                    } catch (_) {}
+                }
+                for (var i = 0; i < wins.length; i++) {
+                    var w = wins[i];
+                    if (w.__weRecorderInstalled) continue;
+                    w.__weRecorderInstalled = true;
+                    try {
+                        var origOpen = w.XMLHttpRequest.prototype.open;
+                        var origSend = w.XMLHttpRequest.prototype.send;
+                        w.XMLHttpRequest.prototype.open = function(method, url) {
+                            this.__weMethod = method;
+                            this.__weUrl = url;
+                            return origOpen.apply(this, arguments);
+                        };
+                        w.XMLHttpRequest.prototype.send = function(body) {
+                            var self = this;
+                            self.__weBody = (typeof body === 'string') ? body : (body ? String(body) : '');
+                            self.addEventListener('loadend', function() {
+                                var txt = '';
+                                try { txt = typeof self.responseText === 'string' ? self.responseText : ''; } catch (_) {}
+                                emit('xhr', self.__weMethod, self.__weUrl, self.__weBody, self.status, txt);
+                            });
+                            return origSend.apply(this, arguments);
+                        };
+                    } catch (_) {}
+                    try {
+                        if (typeof w.fetch === 'function') {
+                            var origFetch = w.fetch;
+                            w.fetch = function(input, init) {
+                                var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                                var method = (init && init.method) ? init.method : (input && input.method ? input.method : 'GET');
+                                var body = (init && init.body) ? String(init.body) : '';
+                                return origFetch.apply(this, arguments).then(function(resp) {
+                                    try {
+                                        var clone = resp.clone();
+                                        clone.text().then(function(t) {
+                                            emit('fetch', method, url, body, resp.status, t);
+                                        }).catch(function() {
+                                            emit('fetch', method, url, body, resp.status, '');
+                                        });
+                                    } catch (_) {
+                                        emit('fetch', method, url, body, resp.status, '');
+                                    }
+                                    return resp;
+                                }).catch(function(err) {
+                                    emit('fetch', method, url, body, -1, String(err));
+                                    throw err;
+                                });
+                            };
+                        }
+                    } catch (_) {}
+                }
+                return JSON.stringify({ installed: true, windowsHooked: wins.length });
+            } catch (e) {
+                return JSON.stringify({ installed: false, error: String(e) });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Fetches a deduplicated list of same-origin router URLs concurrently via Promise.allSettled.
+     * Reuses the authenticated WebView's cookies and approved local TLS session.
+     */
+    fun buildStartConcurrentFetchScript(paths: List<String>): String {
+        val jsList = paths.distinct().joinToString(",") { RouterSecurityHelper.quoteForJs(it) }
+        return """
+            (function() {
+                window.__weBatchFetchDone = false;
+                window.__weBatchFetchResult = null;
+                var paths = [$jsList];
+                Promise.allSettled(paths.map(function(p) {
+                    var sep = p.indexOf('?') >= 0 ? '&' : '?';
+                    return fetch(p + sep + '_t=' + Date.now(), {
+                        method: 'GET',
+                        credentials: 'include',
+                        cache: 'no-store'
+                    }).then(function(resp) {
+                        return resp.text().then(function(text) {
+                            return { path: p, status: resp.status, ok: resp.ok, finalUrl: resp.url || p, text: text || '' };
+                        });
+                    }).catch(function(err) {
+                        return { path: p, status: -1, ok: false, finalUrl: p, text: '', error: String(err) };
+                    });
+                })).then(function(settled) {
+                    var out = [];
+                    for (var i = 0; i < settled.length; i++) {
+                        if (settled[i].status === 'fulfilled') out.push(settled[i].value);
+                        else out.push({ path: paths[i], status: -1, ok: false, error: String(settled[i].reason) });
+                    }
+                    window.__weBatchFetchResult = JSON.stringify({ pending: false, results: out });
+                    window.__weBatchFetchDone = true;
+                });
+                return 'started';
+            })();
+        """.trimIndent()
+    }
+
+    val READ_CONCURRENT_FETCH_JS: String = """
+        (function() {
+            if (!window.__weBatchFetchDone) return JSON.stringify({ pending: true });
+            return window.__weBatchFetchResult || JSON.stringify({ pending: false, results: [] });
+        })();
+    """.trimIndent()
+
+    /**
+     * Checks document readiness and optionally reports whether a target selector exists.
+     */
+    fun buildReadinessCheckScript(hintSelector: String? = null): String {
+        val sel = hintSelector?.let { RouterSecurityHelper.quoteForJs(it) } ?: "null"
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var docs = [];
+                    __gatherDocs(window, docs, 0);
+                    var selector = $sel;
+                    var hasHint = false;
+                    var anyComplete = (document.readyState === 'complete' || document.readyState === 'interactive');
+                    if (selector) {
+                        for (var i = 0; i < docs.length; i++) {
+                            if (docs[i].querySelector(selector)) { hasHint = true; break; }
+                        }
+                    }
+                    return JSON.stringify({ readyState: document.readyState, anyComplete: anyComplete, hasHint: hasHint, docs: docs.length });
+                } catch (e) {
+                    return JSON.stringify({ readyState: 'error', error: String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
 
     /**
      * Strictly distinguishes the WE Huawei DN8245V-56 login screen from the real authenticated dashboard.
@@ -903,6 +1078,9 @@ object HuaweiJsScripts {
                     rowsScanned: tables.length,
                     pairsScanned: pairs.length,
                     extractedFieldsCount: extractedCount,
+                    pageFound: (docs.length > 0 && (tables.length > 0 || pairs.length > 0 || extractedCount > 0)),
+                    isDevicesPage: (urlLow.indexOf('userdev') >= 0 || urlLow.indexOf('lanuser') >= 0),
+                    parseError: null,
                     pageUrl: window.location.href || '',
                     pageTitle: document.title || ''
                 });
@@ -999,6 +1177,9 @@ object HuaweiJsScripts {
                         'input[type="button"][onclick*="Submit" i], button[type="submit"], input[type="submit"]'
                     );
                     if (applyBtn) {
+                        if (!__isBtnEnabled(applyBtn, targetWin)) {
+                            return JSON.stringify({ ok: false, reason: 'apply_button_disabled', changed: changed });
+                        }
                         applyBtn.click();
                         return JSON.stringify({ ok: true, method: 'click', changed: changed });
                     } else if (typeof targetWin.SubmitForm === 'function') {
@@ -1017,7 +1198,446 @@ object HuaweiJsScripts {
     }
 
     /**
-     * Triggers the real Reboot/Restart button on Huawei's reset.asp page inside the authenticated session.
+     * Strictly inspects the live Huawei DN8245V-56 MAC Filter page and reports:
+     * pageFound, parseError, enabled, currentMode, rawModeLabel, supportedModes, rules, and form flags.
+     */
+    val EXTRACT_MAC_FILTER_JS: String = """
+        (function() {
+            try {
+                $SHARED_DOM_HELPERS
+                var docs = [], wins = [];
+                __gatherDocs(window, docs, 0);
+                __gatherWins(window, wins, 0);
+                var macRx = /([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})/;
+                var targetDoc = null, targetWin = null;
+
+                for (var wi = 0; wi < wins.length; wi++) {
+                    var w = wins[wi], d = w.document;
+                    var url = (d.location ? d.location.href : '').toLowerCase();
+                    var bodyLow = (d.body ? (d.body.innerText || '') : '').toLowerCase();
+                    var hasMacMarkers = (
+                        url.indexOf('macfilter') >= 0 ||
+                        d.querySelector('#FilterMode, #MacFilterMode, #FltMode, #EnableMacFilter, #MacFilterEnable, #SourceMACAddress, #MacFilterTable, #macfilter_table, #wlanmacfilter, #Newbutton') !== null ||
+                        bodyLow.indexOf('mac filter') >= 0 ||
+                        bodyLow.indexOf('filter mode') >= 0 ||
+                        bodyLow.indexOf('mac address filter') >= 0
+                    );
+                    if (hasMacMarkers) {
+                        targetDoc = d;
+                        targetWin = w;
+                        break;
+                    }
+                }
+
+                if (!targetDoc || !targetWin) {
+                    return JSON.stringify({ pageFound: false, parseError: 'mac_filter_page_markers_missing', rules: [], supportedModes: [] });
+                }
+
+                // Check enable state
+                var enabled = null;
+                var enableEl = targetDoc.querySelector('#EnableMacFilter, #MacFilterEnable, #EnableMac, #FilterRight, input[id*="EnableMac" i][type="checkbox"], input[name*="EnableMac" i][type="checkbox"], input[id*="MacFilterRight" i][type="checkbox"]');
+                if (!enableEl) {
+                    var cbs = targetDoc.querySelectorAll('input[type="checkbox"]');
+                    for (var ci = 0; ci < cbs.length; ci++) {
+                        var ck = ((cbs[ci].id || '') + ' ' + (cbs[ci].name || '')).toLowerCase();
+                        if (ck.indexOf('enable') >= 0 || ck.indexOf('filter') >= 0) { enableEl = cbs[ci]; break; }
+                    }
+                }
+                if (enableEl && enableEl.type === 'checkbox') enabled = !!enableEl.checked;
+                if (enabled === null && typeof targetWin.enableFilter !== 'undefined') {
+                    enabled = (targetWin.enableFilter === 1 || targetWin.enableFilter === '1' || targetWin.enableFilter === true);
+                }
+
+                // Classify mode options honestly from the actual firmware page
+                function classifyModeText(txt, val) {
+                    var s = (String(txt || '') + ' ' + String(val || '')).toLowerCase();
+                    if (s.indexOf('black') >= 0 || s.indexOf('deny') >= 0 || s.indexOf('forbid') >= 0 || s.indexOf('reject') >= 0 || s.indexOf('block') >= 0 || s.indexOf('discard') >= 0 || val === '0' && s.indexOf('white') < 0 && s.indexOf('allow') < 0) return 'blacklist';
+                    if (s.indexOf('white') >= 0 || s.indexOf('allow') >= 0 || s.indexOf('permit') >= 0 || s.indexOf('accept') >= 0) return 'whitelist';
+                    return 'unknown';
+                }
+
+                var supported = [];
+                var currentMode = 'unknown';
+                var rawModeLabel = null;
+                var modeSelect = targetDoc.querySelector('#FilterMode, #MacFilterMode, #FltMode, #Policy, select[id*="Mode" i], select[name*="Mode" i], select[id*="Policy" i], select[id*="Filter" i]');
+                if (modeSelect && modeSelect.options && modeSelect.options.length > 0) {
+                    for (var oi = 0; oi < modeSelect.options.length; oi++) {
+                        var opt = modeSelect.options[oi];
+                        var cls = classifyModeText(opt.text, opt.value);
+                        if ((cls === 'blacklist' || cls === 'whitelist') && supported.indexOf(cls) < 0) {
+                            supported.push(cls);
+                        }
+                    }
+                    if (modeSelect.selectedIndex >= 0 && modeSelect.options[modeSelect.selectedIndex]) {
+                        var selOpt = modeSelect.options[modeSelect.selectedIndex];
+                        rawModeLabel = (selOpt.text || selOpt.value || '').trim();
+                        currentMode = classifyModeText(selOpt.text, selOpt.value);
+                    }
+                } else {
+                    var radios = targetDoc.querySelectorAll('input[type="radio"]');
+                    for (var ri = 0; ri < radios.length; ri++) {
+                        var rd = radios[ri];
+                        var rLbl = (rd.nextSibling && rd.nextSibling.textContent ? rd.nextSibling.textContent : '') + ' ' + (rd.id || '') + ' ' + (rd.value || '');
+                        var rCls = classifyModeText(rLbl, rd.value);
+                        if ((rCls === 'blacklist' || rCls === 'whitelist') && supported.indexOf(rCls) < 0) {
+                            supported.push(rCls);
+                        }
+                        if (rd.checked && (rCls === 'blacklist' || rCls === 'whitelist')) {
+                            currentMode = rCls;
+                            rawModeLabel = rLbl.trim().substring(0, 40);
+                        }
+                    }
+                }
+                if (currentMode === 'unknown' && typeof targetWin.Mode !== 'undefined') {
+                    rawModeLabel = String(targetWin.Mode);
+                    currentMode = (String(targetWin.Mode) === '0') ? 'blacklist' : ((String(targetWin.Mode) === '1') ? 'whitelist' : 'unknown');
+                }
+                if (supported.length === 0 && (currentMode === 'blacklist' || currentMode === 'whitelist')) {
+                    supported.push(currentMode);
+                }
+
+                // Extract rules strictly from data table rows & Huawei JS rule arrays
+                var rules = [];
+                var seen = {};
+                function addRule(mac, label, rowIdx) {
+                    var norm = __normMac(mac);
+                    if (!macRx.test(norm) || norm === '00:00:00:00:00:00' || norm === 'FF:FF:FF:FF:FF:FF') return;
+                    if (seen[norm]) return;
+                    seen[norm] = true;
+                    rules.push({ mac: norm, label: String(label || '').trim().substring(0, 48), rowIndex: rowIdx });
+                }
+
+                var rows = targetDoc.querySelectorAll('tr');
+                for (var r = 0; r < rows.length; r++) {
+                    var row = rows[r];
+                    // Skip input/config form rows so we don't mistake a typed draft for a saved rule
+                    if (row.querySelector('input[type="text"], input[id*="SourceMAC" i]')) continue;
+                    var cells = row.querySelectorAll('td');
+                    if (cells.length === 0) continue;
+                    var rowText = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
+                    var m = rowText.match(macRx);
+                    if (!m) continue;
+                    var label = '';
+                    for (var cc = 0; cc < cells.length; cc++) {
+                        var ct = (cells[cc].innerText || '').trim();
+                        if (ct && ct.indexOf(m[0]) < 0 && ct.length <= 40 && !/^(delete|remove|edit|حذف)$/i.test(ct)) {
+                            label = ct;
+                            break;
+                        }
+                    }
+                    addRule(m[0], label, r);
+                }
+
+                var jsArrs = [targetWin.MacFilter, targetWin.Macfilter, targetWin.WlanMacFilter, targetWin.stMacFilter, targetWin.macFilterList];
+                for (var ai = 0; ai < jsArrs.length; ai++) {
+                    var arr = jsArrs[ai];
+                    if (!Array.isArray(arr)) continue;
+                    for (var idx = 0; idx < arr.length; idx++) {
+                        var item = arr[idx];
+                        if (!item || typeof item !== 'object') continue;
+                        var macVal = item.SourceMACAddress || item.MACAddress || item.MacAddr || item.mac || '';
+                        var lblVal = item.DeviceName || item.Description || item.Name || item.SSIDName || '';
+                        if (macVal) addRule(macVal, lblVal, idx);
+                    }
+                }
+
+                var formEl = targetDoc.querySelector('#ConfigForm, #TableConfigInfo, #macfilter_form, form');
+                var hasNew = !!targetDoc.querySelector('#Newbutton, input[value="New"], button[id*="New" i]');
+                var hasDel = !!targetDoc.querySelector('#DeleteButton, input[value="Delete"], button[id*="Delete" i]');
+                var hasApply = !!targetDoc.querySelector('#btnApply_ex, #btnApply, #btnApplySubmit, input[value="Apply"], button[id*="Apply" i]');
+
+                return JSON.stringify({
+                    pageFound: true,
+                    parseError: null,
+                    enabled: enabled,
+                    currentMode: currentMode,
+                    rawModeLabel: rawModeLabel,
+                    supportedModes: supported,
+                    rules: rules,
+                    hasNewButton: hasNew,
+                    hasDeleteButton: hasDel,
+                    hasApplyButton: hasApply,
+                    formId: formEl ? (formEl.id || formEl.tagName) : null,
+                    pageUrl: targetDoc.location ? targetDoc.location.href : ''
+                });
+            } catch (e) {
+                return JSON.stringify({ pageFound: false, parseError: String(e), rules: [], supportedModes: [] });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Scoped MAC rule creation script:
+     * - Explicitly enables filter and sets blacklist mode if controls exist.
+     * - Never writes into search/filter boxes.
+     * - Clicks New and scopes MAC input strictly to the config form/row container.
+     * - Refuses to click disabled Apply buttons.
+     * Note: returning submitted:true NEVER proves success; caller MUST wait for captured response + reload verification.
+     */
+    fun buildAddMacFilterScript(
+        macAddress: String,
+        ensureEnabled: Boolean = true,
+        ensureBlacklistMode: Boolean = true
+    ): String {
+        val safeMac = RouterSecurityHelper.quoteForJs(RouterSecurityHelper.normalizeMac(macAddress))
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var wins = [];
+                    __gatherWins(window, wins, 0);
+                    var targetWin = null, targetDoc = null;
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var d = wins[wi].document;
+                        var url = (d.location ? d.location.href : '').toLowerCase();
+                        if (url.indexOf('macfilter') >= 0 || d.querySelector('#FilterMode, #MacFilterMode, #EnableMacFilter, #SourceMACAddress, #Newbutton')) {
+                            targetWin = wins[wi]; targetDoc = d; break;
+                        }
+                    }
+                    if (!targetDoc || !targetWin) {
+                        return JSON.stringify({ ok: false, submitted: false, reason: 'mac_filter_page_not_found' });
+                    }
+
+                    // 1. Capture/click New button to reveal the actual row/form editor
+                    var newBtn = targetDoc.querySelector('#Newbutton, input[value="New"], button[id*="New" i]');
+                    var configContainer = targetDoc.querySelector('#ConfigForm, #TableConfigInfo, #div_ConfigForm, #macfilter_form, #MacFilterForm');
+                    if (newBtn && __isBtnEnabled(newBtn, targetWin)) {
+                        var formVisible = configContainer && __isVisible(configContainer, targetWin);
+                        if (!formVisible) {
+                            newBtn.click();
+                            configContainer = targetDoc.querySelector('#ConfigForm, #TableConfigInfo, #div_ConfigForm, #macfilter_form, #MacFilterForm');
+                        }
+                    }
+
+                    // 2. Scope search strictly to the config container (or non-search form), NEVER document-wide search box!
+                    var scope = configContainer || targetDoc;
+                    function isSearchInput(el) {
+                        var meta = ((el.id || '') + ' ' + (el.name || '') + ' ' + (el.placeholder || '') + ' ' + (el.className || '')).toLowerCase();
+                        return meta.indexOf('search') >= 0 || meta.indexOf('query') >= 0 || meta.indexOf('find') >= 0 || meta.indexOf('keyword') >= 0;
+                    }
+                    var macCandidates = scope.querySelectorAll('#SourceMACAddress, #MacAddress, #MACAddress, input[id*="SourceMAC" i], input[name*="SourceMAC" i], input[id*="mac" i][type="text"], input[name*="mac" i][type="text"]');
+                    var macInput = null;
+                    for (var mi = 0; mi < macCandidates.length; mi++) {
+                        var cand = macCandidates[mi];
+                        if (isSearchInput(cand)) continue;
+                        if (!cand.disabled && !cand.readOnly && __isVisible(cand, targetWin)) {
+                            macInput = cand;
+                            break;
+                        }
+                    }
+                    if (!macInput) {
+                        return JSON.stringify({ ok: false, submitted: false, reason: 'mac_row_input_not_found' });
+                    }
+
+                    // Refine scope to the actual enclosing form/container of the matched input
+                    var formScope = macInput.closest('form') || macInput.closest('#ConfigForm, #TableConfigInfo, #div_ConfigForm, table') || scope;
+
+                    // 3. Fill MAC strictly inside this row's input
+                    __setInputVal(macInput, targetWin, $safeMac);
+
+                    // 4. Enable MAC Filter and select Blacklist mode explicitly if controls exist
+                    var enabledSet = false;
+                    if ($ensureEnabled) {
+                        var enCb = targetDoc.querySelector('#EnableMacFilter, #MacFilterEnable, #EnableMac, #FilterRight, input[id*="EnableMac" i][type="checkbox"], input[name*="EnableMac" i][type="checkbox"]');
+                        if (enCb && enCb.type === 'checkbox' && !enCb.checked && !enCb.disabled) {
+                            enCb.click();
+                            enabledSet = true;
+                        }
+                    }
+                    var modeSet = false;
+                    if ($ensureBlacklistMode) {
+                        var modeSel = targetDoc.querySelector('#FilterMode, #MacFilterMode, #FltMode, #Policy, select[id*="Mode" i], select[name*="Mode" i], select[id*="Policy" i]');
+                        if (modeSel && modeSel.options && !modeSel.disabled) {
+                            for (var oi = 0; oi < modeSel.options.length; oi++) {
+                                var opt = modeSel.options[oi];
+                                var lbl = (String(opt.text || '') + ' ' + String(opt.value || '')).toLowerCase();
+                                if (lbl.indexOf('black') >= 0 || lbl.indexOf('deny') >= 0 || lbl.indexOf('forbid') >= 0 || lbl.indexOf('reject') >= 0 || lbl.indexOf('block') >= 0) {
+                                    if (modeSel.selectedIndex !== oi) {
+                                        modeSel.selectedIndex = oi;
+                                        modeSel.dispatchEvent(new targetWin.Event('change', { bubbles: true }));
+                                        modeSet = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Find Apply button scoped to the SAME form container and verify it is NOT disabled!
+                    var applyBtn = formScope.querySelector('#btnApply_ex, #btnApply, #btnApplySubmit, input[value="Apply"], button[id*="Apply" i], input[type="button"][onclick*="Submit" i], button[type="submit"], input[type="submit"]')
+                        || targetDoc.querySelector('#btnApply_ex, #btnApply, #btnApplySubmit');
+                    if (!applyBtn) {
+                        if (typeof targetWin.SubmitForm === 'function') {
+                            targetWin.SubmitForm();
+                            return JSON.stringify({ ok: true, submitted: true, method: 'SubmitForm', inputId: macInput.id || macInput.name, enabledSet: enabledSet, modeSet: modeSet });
+                        }
+                        if (typeof targetWin.AddSubmitParam === 'function') {
+                            targetWin.AddSubmitParam();
+                            return JSON.stringify({ ok: true, submitted: true, method: 'AddSubmitParam', inputId: macInput.id || macInput.name, enabledSet: enabledSet, modeSet: modeSet });
+                        }
+                        return JSON.stringify({ ok: false, submitted: false, reason: 'apply_button_not_found' });
+                    }
+                    if (!__isBtnEnabled(applyBtn, targetWin)) {
+                        return JSON.stringify({ ok: false, submitted: false, reason: 'apply_button_disabled' });
+                    }
+                    applyBtn.click();
+                    return JSON.stringify({
+                        ok: true,
+                        submitted: true,
+                        method: 'click:' + (applyBtn.id || applyBtn.value || applyBtn.tagName),
+                        inputId: macInput.id || macInput.name || 'mac_input',
+                        formId: formScope.id || formScope.tagName,
+                        enabledSet: enabledSet,
+                        modeSet: modeSet
+                    });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, submitted: false, reason: String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Deletes a real MAC filter rule strictly from the matching table row (never guesses).
+     */
+    fun buildDeleteMacFilterScript(macAddress: String): String {
+        val safeMac = RouterSecurityHelper.quoteForJs(RouterSecurityHelper.normalizeMac(macAddress))
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var targetMac = __normMac($safeMac);
+                    var wins = [];
+                    __gatherWins(window, wins, 0);
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var w = wins[wi], d = w.document;
+                        var rows = d.querySelectorAll('tr');
+                        for (var r = 0; r < rows.length; r++) {
+                            var row = rows[r];
+                            if (row.querySelector('input[type="text"], input[id*="SourceMAC" i]')) continue;
+                            var normRowText = (row.innerText || row.textContent || '').toUpperCase().replace(/-/g, ':');
+                            if (normRowText.indexOf(targetMac) < 0) continue;
+
+                            // Option 1: row has an inline delete/remove button
+                            var inlineDel = row.querySelector('input[value*="Delete" i], input[value*="Remove" i], button[id*="Del" i], a[onclick*="Del" i], img[onclick*="Del" i], span[onclick*="Del" i]');
+                            if (inlineDel && __isBtnEnabled(inlineDel, w)) {
+                                inlineDel.click();
+                                return JSON.stringify({ ok: true, submitted: true, matchedRow: true, method: 'inline_delete' });
+                            }
+
+                            // Option 2: Huawei classic row checkbox (rml) + page DeleteButton
+                            var rowCb = row.querySelector('input[type="checkbox"]');
+                            var delBtn = d.querySelector('#DeleteButton, input[value="Delete"], button[id*="Delete" i], input[type="button"][onclick*="Delete" i]');
+                            if (rowCb && !rowCb.disabled && delBtn) {
+                                // Uncheck all other rule checkboxes first so we ONLY delete the intended MAC!
+                                var allCbs = d.querySelectorAll('input[type="checkbox"][name="rml"], input[id^="rml"]');
+                                for (var ci = 0; ci < allCbs.length; ci++) {
+                                    if (allCbs[ci] !== rowCb && allCbs[ci].checked) allCbs[ci].checked = false;
+                                }
+                                if (!rowCb.checked) rowCb.click();
+                                if (!__isBtnEnabled(delBtn, w)) {
+                                    return JSON.stringify({ ok: false, submitted: false, matchedRow: true, reason: 'delete_button_disabled' });
+                                }
+                                delBtn.click();
+                                return JSON.stringify({ ok: true, submitted: true, matchedRow: true, method: 'checkbox_delete_button' });
+                            }
+                        }
+                    }
+                    return JSON.stringify({ ok: false, submitted: false, matchedRow: false, reason: 'rule_row_not_found' });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, submitted: false, matchedRow: false, reason: String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Explicitly updates MAC filter enabled flag and/or mode (blacklist/whitelist) and submits.
+     */
+    fun buildSetMacFilterConfigScript(enabled: Boolean?, modeKey: String?): String {
+        val enVal = enabled?.toString() ?: "null"
+        val safeMode = modeKey?.let { RouterSecurityHelper.quoteForJs(it.lowercase()) } ?: "null"
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var wins = [];
+                    __gatherWins(window, wins, 0);
+                    var targetWin = null, targetDoc = null;
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var d = wins[wi].document;
+                        var url = (d.location ? d.location.href : '').toLowerCase();
+                        if (url.indexOf('macfilter') >= 0 || d.querySelector('#FilterMode, #MacFilterMode, #EnableMacFilter, #MacFilterEnable')) {
+                            targetWin = wins[wi]; targetDoc = d; break;
+                        }
+                    }
+                    if (!targetDoc || !targetWin) {
+                        return JSON.stringify({ ok: false, submitted: false, reason: 'mac_filter_page_not_found' });
+                    }
+                    var changed = [];
+                    var desiredEn = $enVal;
+                    if (desiredEn !== null) {
+                        var enCb = targetDoc.querySelector('#EnableMacFilter, #MacFilterEnable, #EnableMac, #FilterRight, input[id*="EnableMac" i][type="checkbox"], input[name*="EnableMac" i][type="checkbox"]');
+                        if (!enCb) {
+                            return JSON.stringify({ ok: false, submitted: false, reason: 'enable_control_not_found' });
+                        }
+                        if (enCb.disabled) {
+                            return JSON.stringify({ ok: false, submitted: false, reason: 'enable_control_disabled' });
+                        }
+                        if (!!enCb.checked !== desiredEn) {
+                            enCb.click();
+                            changed.push('enabled');
+                        }
+                    }
+                    var desiredMode = $safeMode;
+                    if (desiredMode !== null) {
+                        var modeSel = targetDoc.querySelector('#FilterMode, #MacFilterMode, #FltMode, #Policy, select[id*="Mode" i], select[name*="Mode" i], select[id*="Policy" i]');
+                        if (modeSel && modeSel.options) {
+                            if (modeSel.disabled) {
+                                return JSON.stringify({ ok: false, submitted: false, reason: 'mode_control_disabled' });
+                            }
+                            var matched = false;
+                            for (var oi = 0; oi < modeSel.options.length; oi++) {
+                                var opt = modeSel.options[oi];
+                                var txt = (String(opt.text || '') + ' ' + String(opt.value || '')).toLowerCase();
+                                var isBlack = txt.indexOf('black') >= 0 || txt.indexOf('deny') >= 0 || txt.indexOf('forbid') >= 0 || txt.indexOf('reject') >= 0 || txt.indexOf('block') >= 0;
+                                var isWhite = txt.indexOf('white') >= 0 || txt.indexOf('allow') >= 0 || txt.indexOf('permit') >= 0 || txt.indexOf('accept') >= 0;
+                                if ((desiredMode === 'blacklist' && isBlack) || (desiredMode === 'whitelist' && isWhite)) {
+                                    modeSel.selectedIndex = oi;
+                                    modeSel.dispatchEvent(new targetWin.Event('change', { bubbles: true }));
+                                    changed.push('mode:' + desiredMode);
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            if (!matched) {
+                                return JSON.stringify({ ok: false, submitted: false, reason: 'mode_not_supported_by_firmware' });
+                            }
+                        } else {
+                            return JSON.stringify({ ok: false, submitted: false, reason: 'mode_control_not_found' });
+                        }
+                    }
+
+                    // Some Huawei pages auto-apply on checkbox/select change; otherwise click Apply
+                    var applyBtn = targetDoc.querySelector('#btnApply_ex, #btnApply, #btnApplySubmit, input[value="Apply"], button[id*="Apply" i]');
+                    if (applyBtn) {
+                        if (!__isBtnEnabled(applyBtn, targetWin)) {
+                            return JSON.stringify({ ok: false, submitted: false, reason: 'apply_button_disabled', changed: changed });
+                        }
+                        applyBtn.click();
+                        return JSON.stringify({ ok: true, submitted: true, method: 'click:' + (applyBtn.id || 'apply'), changed: changed });
+                    }
+                    return JSON.stringify({ ok: true, submitted: true, method: 'auto_on_change', changed: changed });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, submitted: false, reason: String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Strictly targets ONLY the Reboot/Restart button on Huawei's reset.asp page.
+     * Explicitly rejects Factory Reset / Restore Default buttons and disabled buttons.
      */
     val TRIGGER_REBOOT_JS: String = """
         (function() {
@@ -1025,73 +1645,39 @@ object HuaweiJsScripts {
                 $SHARED_DOM_HELPERS
                 var wins = [];
                 __gatherWins(window, wins, 0);
+                function isDangerousFactoryReset(el) {
+                    var txt = ((el.id || '') + ' ' + (el.name || '') + ' ' + (el.value || '') + ' ' + (el.innerText || '')).toLowerCase();
+                    return txt.indexOf('factory') >= 0 || txt.indexOf('default') >= 0 || txt.indexOf('restore') >= 0 || txt.indexOf('ضبط المصنع') >= 0;
+                }
                 for (var wi = 0; wi < wins.length; wi++) {
                     var w = wins[wi], d = w.document;
-                    var btn = d.querySelector('#btnReboot, #RebootButton, #reboot, input[value*="Reboot" i], input[value*="Restart" i], button[id*="reboot" i]');
-                    if (btn) {
-                        btn.click();
-                        return JSON.stringify({ ok: true, method: 'click:' + (btn.id || btn.value || 'btn') });
-                    }
-                    var allBtns = d.querySelectorAll('button, input[type="button"], input[type="submit"]');
-                    for (var i = 0; i < allBtns.length; i++) {
-                        var lbl = (allBtns[i].innerText || allBtns[i].value || '').toLowerCase();
-                        if (lbl.indexOf('reboot') >= 0 || lbl.indexOf('restart') >= 0 || lbl.indexOf('إعادة تشغيل') >= 0) {
-                            allBtns[i].click();
-                            return JSON.stringify({ ok: true, method: 'label:' + lbl });
+                    var url = (d.location ? d.location.href : '').toLowerCase();
+                    var isResetPage = url.indexOf('/reset/reset.asp') >= 0 || url.indexOf('reboot.asp') >= 0 || d.querySelector('#btnReboot, #RebootButton') !== null;
+                    if (!isResetPage) continue;
+
+                    var btn = d.querySelector('#btnReboot, #RebootButton, #reboot, input[value*="Reboot" i], button[id*="reboot" i]');
+                    if (btn && !isDangerousFactoryReset(btn)) {
+                        if (!__isBtnEnabled(btn, w)) {
+                            return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_disabled' });
                         }
+                        btn.click();
+                        return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'click:' + (btn.id || btn.value || 'btnReboot') });
                     }
                     if (typeof w.Reboot === 'function') {
                         w.Reboot();
-                        return JSON.stringify({ ok: true, method: 'fn:Reboot' });
+                        return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:Reboot' });
                     }
+                    return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_not_found' });
                 }
-                return JSON.stringify({ ok: false, reason: 'reboot_button_not_found' });
+                return JSON.stringify({ ok: false, submitted: false, pageFound: false, reason: 'not_on_reset_page' });
             } catch (e) {
-                return JSON.stringify({ ok: false, reason: String(e) });
+                return JSON.stringify({ ok: false, submitted: false, pageFound: false, reason: String(e) });
             }
         })();
     """.trimIndent()
 
     /**
-     * Adds a MAC address rule directly on the authenticated Huawei MAC Filter page.
-     */
-    fun buildAddMacFilterScript(macAddress: String): String {
-        val safeMac = RouterSecurityHelper.quoteForJs(macAddress.trim().uppercase())
-        return """
-            (function() {
-                try {
-                    $SHARED_DOM_HELPERS
-                    var wins = [];
-                    __gatherWins(window, wins, 0);
-                    for (var wi = 0; wi < wins.length; wi++) {
-                        var w = wins[wi], d = w.document;
-                        var newBtn = d.querySelector('#Newbutton, input[value="New"], button[id*="New" i]');
-                        var macInput = d.querySelector('#SourceMACAddress, #MacAddress, #MACAddress, input[id*="mac" i][type="text"], input[name*="mac" i][type="text"]');
-                        if (!macInput && newBtn) {
-                            newBtn.click();
-                            macInput = d.querySelector('#SourceMACAddress, #MacAddress, #MACAddress, input[id*="mac" i][type="text"], input[name*="mac" i][type="text"]');
-                        }
-                        if (macInput) {
-                            __setInputVal(macInput, w, $safeMac);
-                            var applyBtn = d.querySelector('#btnApply_ex, #btnApply, #btnApplySubmit, input[value="Apply"], button[id*="Apply" i]');
-                            if (applyBtn) {
-                                applyBtn.click();
-                                return JSON.stringify({ ok: true, method: 'apply' });
-                            }
-                            return JSON.stringify({ ok: false, reason: 'apply_button_not_found' });
-                        }
-                    }
-                    return JSON.stringify({ ok: false, reason: 'mac_form_not_found' });
-                } catch (e) {
-                    return JSON.stringify({ ok: false, reason: String(e) });
-                }
-            })();
-        """.trimIndent()
-    }
-
-    /**
-     * Tries to click a matching navigation link/menu item inside the live Huawei interface
-     * (including same-origin iframes/frames), falling back to reporting not_found.
+     * Tries to click a matching navigation link/menu item inside the live Huawei interface.
      */
     fun buildNavigateMenuScript(keywords: List<String>): String {
         val jsArray = keywords.joinToString(",") { RouterSecurityHelper.quoteForJs(it.lowercase()) }
