@@ -48,6 +48,12 @@ fun DevicesTab(
     val coroutineScope = rememberCoroutineScope()
 
     var deviceToConfirm by remember { mutableStateOf<Pair<ConnectedDevice, Boolean>?>(null) } // device to isBlocked
+    var showOnlineOnly by remember { mutableStateOf(true) }
+
+    val onlineDevices = remember(devices) { devices.filter { it.isActive } }
+    val displayedDevices = remember(devices, showOnlineOnly, onlineDevices) {
+        if (showOnlineOnly) onlineDevices else devices
+    }
 
     Column(
         modifier = Modifier
@@ -69,7 +75,7 @@ fun DevicesTab(
                 )
                 Text(
                     text = if (devices.isEmpty()) "اضغط تحديث لسحب القائمة الحقيقية"
-                    else "الأجهزة: ${devices.size} • قواعد الحظر: ${macFilterState.rules.size}",
+                    else "متصل الآن: ${onlineDevices.size} • الإجمالي: ${devices.size} • محظور: ${macFilterState.rules.size}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -87,6 +93,28 @@ fun DevicesTab(
                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("تحديث")
+            }
+        }
+
+        if (devices.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = showOnlineOnly,
+                    onClick = { showOnlineOnly = true },
+                    label = { Text("المتصلة الآن (${onlineDevices.size})") },
+                    leadingIcon = { Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("devices_filter_online")
+                )
+                FilterChip(
+                    selected = !showOnlineOnly,
+                    onClick = { showOnlineOnly = false },
+                    label = { Text("الكل (${devices.size})") },
+                    leadingIcon = { Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("devices_filter_all")
+                )
             }
         }
 
@@ -161,7 +189,7 @@ fun DevicesTab(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(devices, key = { RouterSecurityHelper.normalizeMac(it.macAddress) }) { device ->
+                items(displayedDevices, key = { RouterSecurityHelper.normalizeMac(it.macAddress) }) { device ->
                     val normMac = RouterSecurityHelper.normalizeMac(device.macAddress)
                     val isBlocked = macFilterState.isMacBlocked(normMac)
                     val isThisRowPending = pendingDeviceMac == normMac
@@ -279,6 +307,17 @@ private fun DeviceCard(
                     Text(text = device.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (!device.isActive) {
+                        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp)) {
+                            Text(
+                                text = "غير متصل",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
                     if (isBlocked) {
                         Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(8.dp)) {
                             Text(

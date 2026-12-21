@@ -320,4 +320,95 @@ class RouterCommandLogicTest {
         assertEquals("5.1", json?.getString("attUp"))
         assertEquals("Up", json?.getString("dslStatus"))
     }
+
+    @Test
+    fun `isValidWanIpv4 rejects MAC Address header label LAN and zero IPs`() {
+        assertFalse(RouterSecurityHelper.isValidWanIpv4("MAC Address"))
+        assertFalse(RouterSecurityHelper.isValidWanIpv4("0.0.0.0"))
+        assertFalse(RouterSecurityHelper.isValidWanIpv4("192.168.1.15"))
+        assertFalse(RouterSecurityHelper.isValidWanIpv4("127.0.0.1"))
+        assertFalse(RouterSecurityHelper.isValidWanIpv4(null))
+        assertTrue(RouterSecurityHelper.isValidWanIpv4("197.45.12.8"))
+        assertTrue(RouterSecurityHelper.isValidWanIpv4("100.64.10.2"))
+    }
+
+    @Test
+    fun `devices deduplicate preferring active and parse online vs offline status`() {
+        val jsHtml = """
+            <script>
+              var UserDevinfo = new Array(
+                new USERDevice("IGD.1","192.168.1.10","aa:bb:cc:00:00:01","SSID5","OFFLINE","PhoneOld"),
+                new USERDevice("IGD.2","192.168.1.10","AA-BB-CC-00-00-01","SSID5","ONLINE","PhoneNow"),
+                new USERDevice("IGD.3","192.168.1.11","aa:bb:cc:00:00:02","LAN1","OFFLINE","PC"),
+                null
+              );
+            </script>
+        """.trimIndent()
+        val (found, devs, err) = HuaweiResponseParser.parseDevicesFromResponse(
+            "/html/bbsp/userdevinfo/userdevinfo1.asp",
+            jsHtml
+        )
+        assertTrue(found)
+        assertNull(err)
+        assertEquals(2, devs.size)
+        val phone = devs.first { it.macAddress == "AA:BB:CC:00:00:01" }
+        val pc = devs.first { it.macAddress == "AA:BB:CC:00:00:02" }
+        assertTrue(phone.isActive)
+        assertFalse(pc.isActive)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = RouterManager(context)
+        try {
+            manager.applyConnectedDevicesExtraction(
+                listOf(
+                    ConnectedDevice("1", "Old", "192.168.1.5", "aa-11-22-33-44-55", "Wi-Fi", isActive = false),
+                    ConnectedDevice("2", "Now", "192.168.1.5", "AA:11:22:33:44:55", "5GHz", isActive = true),
+                    ConnectedDevice("3", "Away", "192.168.1.9", "BB:11:22:33:44:55", "2.4GHz", isActive = false)
+                ),
+                pageFound = true,
+                parseError = null
+            )
+            val saved = manager.connectedDevices.value
+            assertEquals(2, saved.size)
+            assertTrue(saved[0].isActive)
+            assertEquals("AA:11:22:33:44:55", saved[0].macAddress)
+            assertFalse(saved[1].isActive)
+        } finally {
+            manager.dispose()
+        }
+    }
+
+    @Test
+    fun `parseGenericMetricsToJson parses 3-column dslinfo html table for download upload and SNR`() {
+        val dsl3ColHtml = """
+            <table>
+              <tr><th>Item</th><th>Downstream</th><th>Upstream</th></tr>
+              <tr><td>Actual Rate(kbps)</td><td>30719</td><td>3071</td></tr>
+              <tr><td>Attainable Rate(kbps)</td><td>58420</td><td>14200</td></tr>
+              <tr><td>SNR margin(dB)</td><td>13.6</td><td>18.4</td></tr>
+              <tr><td>Line attenuation(dB)</td><td>12.2</td><td>7.8</td></tr>
+            </table>
+        """.trimIndent()
+        val json = HuaweiResponseParser.parseGenericMetricsToJson("/html/ssmp/deviceinfo/dslinfo.asp", dsl3ColHtml)
+        assertEquals("30719 kbps", json?.getString("downRate"))
+        assertEquals("3071 kbps", json?.getString("upRate"))
+        assertEquals("58420 kbps", json?.getString("maxDown"))
+        assertEquals("14200 kbps", json?.getString("maxUp"))
+        assertEquals("13.6", json?.getString("snrDown"))
+        assertEquals("18.4", json?.getString("snrUp"))
+        assertEquals("12.2", json?.getString("attDown"))
+        assertEquals("7.8", json?.getString("attUp"))
+    }
+
+    @Test
+    fun `normalizeDbMetric converts Huawei tenth-dB integers and strips redundant units`() {
+        assertEquals("14.5", RouterSecurityHelper.normalizeDbMetric("145"))
+        assertEquals("11.6", RouterSecurityHelper.normalizeDbMetric("11.6 dB"))
+        assertEquals("8.4", RouterSecurityHelper.normalizeDbMetric("8,4"))
+        assertEquals("12", RouterSecurityHelper.normalizeDbMetric("12.0 dB"))
+        assertEquals("9", RouterSecurityHelper.normalizeDbMetric("9"))
+        assertNull(RouterSecurityHelper.normalizeDbMetric("--"))
+        assertEquals("ممتاز", RouterSecurityHelper.evaluateSnrHealth("145"))
+        assertEquals("جيد ومستقر", RouterSecurityHelper.evaluateSnrHealth("9.5 dB"))
+    }
 }

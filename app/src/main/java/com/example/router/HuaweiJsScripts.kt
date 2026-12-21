@@ -828,21 +828,96 @@ object HuaweiJsScripts {
                 var swVer = findPairValue(['software version', 'firmware version', 'sw version', 'إصدار البرنامج']);
                 var serial = findPairValue(['serial number', 'device sn', 'ont sn', 'sn']);
                 var uptime = findPairValue(['uptime', 'system up time', 'device up time', 'running time', 'مدة التشغيل']);
+                var wanIpRx = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+                function isValidPublicWanIp(v) {
+                    if (!v || !wanIpRx.test(v)) return false;
+                    return v !== '0.0.0.0' && v.indexOf('192.168.') !== 0 && v.indexOf('127.') !== 0;
+                }
                 var wanIp = findPairValue(['external ip', 'wan ip', 'ipv4 address', 'ip address']);
-                if (wanIp && (wanIp.indexOf('192.168.') === 0 || wanIp.indexOf('10.') === 0 || wanIp.indexOf(':') >= 0)) {
+                if (!isValidPublicWanIp(wanIp)) {
                     var strictWan = findPairValue(['external ip', 'wan ip']);
-                    wanIp = (strictWan && strictWan.indexOf('192.168.') !== 0) ? strictWan : null;
+                    wanIp = isValidPublicWanIp(strictWan) ? strictWan : null;
                 }
                 var wanStatus = findPairValue(['wan status', 'connection status', 'ipv4 status', 'link status']);
-                var dslStatus = findPairValue(['dsl status', 'line status', 'modulation', 'xdsl', 'synchronization', 'dsl mode']);
-                var downRate = findPairValue(['actual rate(kbps)', 'downstream current rate', 'downstream rate', 'actual data rate(down)', 'line rate (down)', 'downstream actual']);
-                var upRate = findPairValue(['upstream current rate', 'upstream rate', 'actual data rate(up)', 'line rate (up)', 'upstream actual']);
-                var maxDown = findPairValue(['attainable rate(kbps)', 'downstream attainable', 'attainable rate', 'max rate', 'downstream max']);
-                var maxUp = findPairValue(['upstream attainable', 'upstream max']);
-                var snrDown = findPairValue(['snr margin(db)', 'downstream snr', 'snr margin', 'noise margin']);
-                var snrUp = findPairValue(['upstream snr', 'upstream noise margin']);
-                var attDown = findPairValue(['line attenuation(db)', 'downstream attenuation', 'line attenuation', 'attenuation']);
-                var attUp = findPairValue(['upstream attenuation']);
+                var dslStatus = findPairValue(['dsl status', 'line status', 'modulation', 'xdsl', 'synchronization', 'dsl mode', 'line state', 'standard']);
+                var downRate = null;
+                var upRate = null;
+                var maxDown = null;
+                var maxUp = null;
+                var snrDown = null;
+                var snrUp = null;
+                var attDown = null;
+                var attUp = null;
+                var dslLabels = [];
+
+                function normDbJs(v, allowTenthScale) {
+                    if (v == null) return null;
+                    var s = String(v).trim().replace(',', '.');
+                    var m = s.match(/-?\d+(?:\.\d+)?/);
+                    if (!m) return null;
+                    var tok = m[0];
+                    var num = parseFloat(tok);
+                    if (isNaN(num)) return null;
+                    if (allowTenthScale && tok.indexOf('.') < 0 && num >= 51 && num <= 600 && s.toLowerCase().indexOf('db') < 0) {
+                        num = num / 10.0;
+                    }
+                    return (num % 1 === 0) ? String(num.toFixed(0)) : String(num.toFixed(1));
+                }
+
+                // 1. Scan 3+ column Huawei DN8245V-56 dslinfo.asp tables FIRST:
+                //    [metric label | downstream | upstream] so pair matching never steals row[1] and skips upstream!
+                for (var ti = 0; ti < tables.length; ti++) {
+                    var tr = tables[ti];
+                    if (tr.length < 2) continue;
+                    var tLbl = (tr[0] || '').toLowerCase();
+                    if (urlLow.indexOf('dsl') >= 0 && tr[0] && tr[0].length <= 45 && dslLabels.length < 18) {
+                        dslLabels.push(tr[0].substring(0, 40));
+                    }
+                    if (tr.length >= 3) {
+                        var v1 = (tr[1] || '').trim();
+                        var v2 = (tr[2] || '').trim();
+                        var num1 = (v1.match(/-?\d+(?:\.\d+)?/) || [])[0];
+                        var num2 = (v2.match(/-?\d+(?:\.\d+)?/) || [])[0];
+                        if (!num1 && !num2) continue;
+                        if (tLbl.indexOf('actual rate') >= 0 || tLbl.indexOf('current rate') >= 0 || tLbl.indexOf('line rate') >= 0 || tLbl.indexOf('actual data rate') >= 0 || tLbl.indexOf('curr rate') >= 0 || tLbl.indexOf('data rate') >= 0) {
+                            if (num1 && !downRate) downRate = num1 + ' kbps';
+                            if (num2 && !upRate) upRate = num2 + ' kbps';
+                        } else if (tLbl.indexOf('attainable') >= 0 || tLbl.indexOf('max rate') >= 0 || tLbl.indexOf('max data rate') >= 0 || tLbl.indexOf('max line rate') >= 0) {
+                            if (num1 && !maxDown) maxDown = num1 + ' kbps';
+                            if (num2 && !maxUp) maxUp = num2 + ' kbps';
+                        } else if (tLbl.indexOf('noise margin') >= 0 || tLbl.indexOf('snr') >= 0) {
+                            if (num1 && !snrDown) snrDown = normDbJs(v1, false);
+                            if (num2 && !snrUp) snrUp = normDbJs(v2, false);
+                        } else if (tLbl.indexOf('attenuation') >= 0) {
+                            if (num1 && !attDown) attDown = normDbJs(v1, false);
+                            if (num2 && !attUp) attUp = normDbJs(v2, false);
+                        }
+                    }
+                }
+
+                // 2. Fallback to 2-column label/value pairs for firmware revisions with separate rows per direction
+                if (!downRate) downRate = findPairValue(['downstream actual rate', 'downstream current rate', 'downstream line rate', 'actual data rate(down)', 'line rate (down)', 'downstream rate', 'actual rate(kbps)', 'down rate']);
+                if (!upRate) upRate = findPairValue(['upstream actual rate', 'upstream current rate', 'upstream line rate', 'actual data rate(up)', 'line rate (up)', 'upstream rate', 'up rate']);
+                if (!maxDown) maxDown = findPairValue(['downstream attainable', 'downstream max', 'max attainable', 'attainable rate(kbps)']);
+                if (!maxUp) maxUp = findPairValue(['upstream attainable', 'upstream max']);
+                if (!snrDown) snrDown = normDbJs(findPairValue(['downstream snr', 'downstream noise margin', 'snr margin(db)', 'snr margin', 'noise margin']), false);
+                if (!snrUp) snrUp = normDbJs(findPairValue(['upstream snr', 'upstream noise margin']), false);
+                if (!attDown) attDown = normDbJs(findPairValue(['downstream attenuation', 'line attenuation(db)', 'line attenuation', 'attenuation']), false);
+                if (!attUp) attUp = normDbJs(findPairValue(['upstream attenuation']), false);
+                // Fallback: scan tables for a real non-LAN WAN IPv4 if still missing on waninfo_tedata.asp
+                if (!wanIp && urlLow.indexOf('wan') >= 0) {
+                    var anyIpRx = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g;
+                    for (var wiIp = 0; wiIp < tables.length && !wanIp; wiIp++) {
+                        var joined = tables[wiIp].join(' ');
+                        var ipM;
+                        while ((ipM = anyIpRx.exec(joined)) !== null) {
+                            if (isValidPublicWanIp(ipM[1]) && ipM[1].indexOf('255.') !== 0 && !/\.0$/.test(ipM[1]) && !/\.255$/.test(ipM[1])) {
+                                wanIp = ipM[1];
+                                break;
+                            }
+                        }
+                    }
+                }
 
                 // Check Huawei JS global objects directly
                 for (var wi = 0; wi < wins.length; wi++) {
@@ -871,10 +946,10 @@ object HuaweiJsScripts {
                             if (!upRate && ds.UpstreamCurrRate) upRate = String(ds.UpstreamCurrRate) + ' kbps';
                             if (!maxDown && ds.DownstreamMaxRate) maxDown = String(ds.DownstreamMaxRate) + ' kbps';
                             if (!maxUp && ds.UpstreamMaxRate) maxUp = String(ds.UpstreamMaxRate) + ' kbps';
-                            if (!snrDown && ds.DownstreamNoiseMargin != null) snrDown = String(ds.DownstreamNoiseMargin);
-                            if (!snrUp && ds.UpstreamNoiseMargin != null) snrUp = String(ds.UpstreamNoiseMargin);
-                            if (!attDown && ds.DownstreamAttenuation != null) attDown = String(ds.DownstreamAttenuation);
-                            if (!attUp && ds.UpstreamAttenuation != null) attUp = String(ds.UpstreamAttenuation);
+                            if (!snrDown && ds.DownstreamNoiseMargin != null) snrDown = normDbJs(ds.DownstreamNoiseMargin, true);
+                            if (!snrUp && ds.UpstreamNoiseMargin != null) snrUp = normDbJs(ds.UpstreamNoiseMargin, true);
+                            if (!attDown && ds.DownstreamAttenuation != null) attDown = normDbJs(ds.DownstreamAttenuation, true);
+                            if (!attUp && ds.UpstreamAttenuation != null) attUp = normDbJs(ds.UpstreamAttenuation, true);
                         }
                     } catch (_) {}
                     try {
@@ -903,10 +978,10 @@ object HuaweiJsScripts {
                 if (!upRate) upRate = findScriptString(/UpstreamCurrRate\s*[:=]\s*["']?(\d{2,7})/i);
                 if (!maxDown) maxDown = findScriptString(/DownstreamMaxRate\s*[:=]\s*["']?(\d{2,7})/i);
                 if (!maxUp) maxUp = findScriptString(/UpstreamMaxRate\s*[:=]\s*["']?(\d{2,7})/i);
-                if (!snrDown) snrDown = findScriptString(/DownstreamNoiseMargin\s*[:=]\s*["']?([\d.]{1,6})/i);
-                if (!snrUp) snrUp = findScriptString(/UpstreamNoiseMargin\s*[:=]\s*["']?([\d.]{1,6})/i);
-                if (!attDown) attDown = findScriptString(/DownstreamAttenuation\s*[:=]\s*["']?([\d.]{1,6})/i);
-                if (!attUp) attUp = findScriptString(/UpstreamAttenuation\s*[:=]\s*["']?([\d.]{1,6})/i);
+                if (!snrDown) snrDown = normDbJs(findScriptString(/DownstreamNoiseMargin\s*[:=]\s*["']?(-?[\d.]{1,6})/i), true);
+                if (!snrUp) snrUp = normDbJs(findScriptString(/UpstreamNoiseMargin\s*[:=]\s*["']?(-?[\d.]{1,6})/i), true);
+                if (!attDown) attDown = normDbJs(findScriptString(/DownstreamAttenuation\s*[:=]\s*["']?(-?[\d.]{1,6})/i), true);
+                if (!attUp) attUp = normDbJs(findScriptString(/UpstreamAttenuation\s*[:=]\s*["']?(-?[\d.]{1,6})/i), true);
                 if (!wanIp) {
                     var ipCand = findScriptString(/ExternalIPAddress\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i);
                     if (ipCand && ipCand !== '0.0.0.0' && ipCand.indexOf('192.168.') !== 0) wanIp = ipCand;
@@ -925,15 +1000,23 @@ object HuaweiJsScripts {
                     return u && u !== '00:00:00:00:00:00' && u !== 'FF:FF:FF:FF:FF:FF';
                 }
 
+                function parseActiveFlag(text, objStatus) {
+                    var s = String(objStatus != null ? objStatus : (text || '')).toLowerCase();
+                    if (/\boffline\b|\binactive\b|\bdisconnected\b|\bdown\b|\bexpired\b|\bغير متصل\b/.test(s)) return false;
+                    if (/\bonline\b|\bactive\b|\bconnected\b|\bup\b|\bمتصل\b/.test(s)) return true;
+                    return true;
+                }
+
                 for (var i = 0; i < tables.length; i++) {
                     var rowStr = tables[i].join(' | ');
                     var mMatch = rowStr.match(macRegex);
                     if (!mMatch || !isValidMacVal(mMatch[0])) continue;
-                    var mac = mMatch[0].toUpperCase();
+                    var mac = mMatch[0].toUpperCase().replace(/-/g, ':');
                     var iMatch = rowStr.match(ipRegex);
                     if (iMatch) {
+                        var rowActive = parseActiveFlag(rowStr, null);
                         if (!seenMacs[mac]) {
-                            seenMacs[mac] = true;
+                            seenMacs[mac] = devices.length + 1;
                             var ip = iMatch[0];
                             var nameCandidate = '';
                             for (var cc = 0; cc < tables[i].length; cc++) {
@@ -949,7 +1032,9 @@ object HuaweiJsScripts {
                             else if (rLow.indexOf('2.4') >= 0 || rLow.indexOf('wlan1') >= 0 || rLow.indexOf('ssid1') >= 0) connType = '2.4GHz';
                             else if (rLow.indexOf('wlan') >= 0 || rLow.indexOf('ssid') >= 0 || rLow.indexOf('wi-fi') >= 0) connType = 'Wi-Fi';
                             else if (rLow.indexOf('lan') >= 0 || rLow.indexOf('eth') >= 0) connType = 'LAN';
-                            devices.push({ name: nameCandidate || ('جهاز ' + ip), ip: ip, mac: mac, type: connType });
+                            devices.push({ name: nameCandidate || ('جهاز ' + ip), ip: ip, mac: mac, type: connType, isActive: rowActive });
+                        } else if (rowActive) {
+                            devices[seenMacs[mac] - 1].isActive = true;
                         }
                     } else if (isMacFilterPage) {
                         var label = tables[i].filter(function(cell) { return cell !== mMatch[0] && cell.length < 40; }).slice(0, 1).join('');
@@ -967,22 +1052,28 @@ object HuaweiJsScripts {
                         for (var idx = 0; idx < arr.length; idx++) {
                             var dev = arr[idx];
                             if (!dev || typeof dev !== 'object') continue;
-                            var dMac = String(dev.MacAddr || dev.MACAddress || dev.mac || '').toUpperCase();
+                            var dMac = String(dev.MacAddr || dev.MACAddress || dev.mac || '').toUpperCase().replace(/-/g, ':');
                             var dIp = String(dev.IpAddr || dev.IPAddress || dev.ip || '');
-                            if (dMac && macRegex.test(dMac) && isValidMacVal(dMac) && dIp && ipRegex.test(dIp) && !seenMacs[dMac]) {
-                                seenMacs[dMac] = true;
-                                var port = String(dev.Port || dev.PortType || dev.InterfaceType || '').toLowerCase();
-                                var dtype = 'غير محدد';
-                                if (port.indexOf('5') >= 0) dtype = '5GHz';
-                                else if (port.indexOf('2.4') >= 0 || port.indexOf('ssid1') >= 0) dtype = '2.4GHz';
-                                else if (port.indexOf('wlan') >= 0 || port.indexOf('ssid') >= 0) dtype = 'Wi-Fi';
-                                else if (port.indexOf('lan') >= 0 || port.indexOf('eth') >= 0) dtype = 'LAN';
-                                devices.push({
-                                    name: unescapeJsStr(String(dev.HostName || dev.DeviceName || dev.Name || ('جهاز ' + dIp))),
-                                    ip: dIp,
-                                    mac: dMac,
-                                    type: dtype
-                                });
+                            if (dMac && macRegex.test(dMac) && isValidMacVal(dMac) && dIp && ipRegex.test(dIp)) {
+                                var devActive = parseActiveFlag('', dev.DevStatus || dev.Status || dev.Active || dev.State);
+                                if (!seenMacs[dMac]) {
+                                    seenMacs[dMac] = devices.length + 1;
+                                    var port = String(dev.Port || dev.PortType || dev.InterfaceType || '').toLowerCase();
+                                    var dtype = 'غير محدد';
+                                    if (port.indexOf('5') >= 0) dtype = '5GHz';
+                                    else if (port.indexOf('2.4') >= 0 || port.indexOf('ssid1') >= 0) dtype = '2.4GHz';
+                                    else if (port.indexOf('wlan') >= 0 || port.indexOf('ssid') >= 0) dtype = 'Wi-Fi';
+                                    else if (port.indexOf('lan') >= 0 || port.indexOf('eth') >= 0) dtype = 'LAN';
+                                    devices.push({
+                                        name: unescapeJsStr(String(dev.HostName || dev.DeviceName || dev.Name || ('جهاز ' + dIp))),
+                                        ip: dIp,
+                                        mac: dMac,
+                                        type: dtype,
+                                        isActive: devActive
+                                    });
+                                } else if (devActive) {
+                                    devices[seenMacs[dMac] - 1].isActive = true;
+                                }
                             }
                         }
                     }
@@ -994,17 +1085,23 @@ object HuaweiJsScripts {
                     var cm;
                     while ((cm = ctorRx.exec(allScripts)) !== null) {
                         var parts = cm[1].match(/"([^"]*)"|'([^']*)'/g) || [];
-                        var dIp2 = '', dMac2 = '', dName2 = '', dPort2 = '';
+                        var dIp2 = '', dMac2 = '', dName2 = '', dPort2 = '', dStatus2 = '';
                         for (var p = 0; p < parts.length; p++) {
                             var pv = parts[p].slice(1, -1).trim();
                             if (!dIp2 && ipRegex.test(pv)) dIp2 = pv;
-                            else if (!dMac2 && macRegex.test(pv) && isValidMacVal(pv)) dMac2 = pv.toUpperCase();
+                            else if (!dMac2 && macRegex.test(pv) && isValidMacVal(pv)) dMac2 = pv.toUpperCase().replace(/-/g, ':');
+                            else if (!dStatus2 && /^(online|offline|active|inactive|connected|disconnected)$/i.test(pv)) dStatus2 = pv;
                             else if (!dPort2 && /ssid|wlan|lan|eth|wifi|5g|2\.4/i.test(pv)) dPort2 = pv;
                             else if (!dName2 && pv.length >= 2 && pv.length <= 42 && !/^(online|offline|dhcp|static|\d+|br\d+|InternetGateway)/i.test(pv) && pv.indexOf('.') < 0 && pv.indexOf(':') < 0) dName2 = pv;
                         }
-                        if (dMac2 && dIp2 && !seenMacs[dMac2]) {
-                            seenMacs[dMac2] = true;
-                            devices.push({ name: unescapeJsStr(dName2) || ('جهاز ' + dIp2), ip: dIp2, mac: dMac2, type: dPort2 || 'غير محدد' });
+                        if (dMac2 && dIp2) {
+                            var cActive = parseActiveFlag('', dStatus2);
+                            if (!seenMacs[dMac2]) {
+                                seenMacs[dMac2] = devices.length + 1;
+                                devices.push({ name: unescapeJsStr(dName2) || ('جهاز ' + dIp2), ip: dIp2, mac: dMac2, type: dPort2 || 'غير محدد', isActive: cActive });
+                            } else if (cActive) {
+                                devices[seenMacs[dMac2] - 1].isActive = true;
+                            }
                         }
                     }
                 }
@@ -1121,6 +1218,7 @@ object HuaweiJsScripts {
                     extractedFieldsCount: extractedCount,
                     pageFound: (docs.length > 0 && (tables.length > 0 || pairs.length > 0 || extractedCount > 0)),
                     isDevicesPage: (devices.length > 0 || ((urlLow.indexOf('getlanuserdevinfo') >= 0) && tables.length > 0)),
+                    dslLabels: dslLabels,
                     parseError: null,
                     pageUrl: window.location.href || '',
                     pageTitle: document.title || ''
@@ -1693,22 +1791,53 @@ object HuaweiJsScripts {
                 for (var wi = 0; wi < wins.length; wi++) {
                     var w = wins[wi], d = w.document;
                     var url = (d.location ? d.location.href : '').toLowerCase();
-                    var isResetPage = url.indexOf('/reset/reset.asp') >= 0 || url.indexOf('reboot.asp') >= 0 || d.querySelector('#btnReboot, #RebootButton') !== null;
+                    var isResetPage = url.indexOf('/reset/reset.asp') >= 0 || url.indexOf('reboot.asp') >= 0 || d.querySelector('#btnReboot, #RebootButton, #btnRestart') !== null;
                     if (!isResetPage) continue;
 
-                    var btn = d.querySelector('#btnReboot, #RebootButton, #reboot, input[value*="Reboot" i], button[id*="reboot" i]');
-                    if (btn && !isDangerousFactoryReset(btn)) {
-                        if (!__isBtnEnabled(btn, w)) {
-                            return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_disabled' });
+                    var btn = d.querySelector(
+                        '#btnReboot, #RebootButton, #reboot, #btnRestart, #RestartButton, #btnReset, ' +
+                        'input[value*="Reboot" i], input[value*="Restart" i], ' +
+                        'button[id*="reboot" i], button[id*="restart" i], ' +
+                        'input[onclick*="Reboot" i], button[onclick*="Reboot" i], ' +
+                        'input[onclick*="Restart" i], button[onclick*="Restart" i]'
+                    );
+                    if (btn && isDangerousFactoryReset(btn)) btn = null;
+
+                    if (!btn) {
+                        var allBtns = d.querySelectorAll('button, input[type="button"], input[type="submit"], a[onclick], div[onclick], span[onclick]');
+                        var seenLabels = [];
+                        for (var bi = 0; bi < allBtns.length; bi++) {
+                            var el = allBtns[bi];
+                            var lbl = ((el.value || el.innerText || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('onclick') || '')).trim();
+                            if (lbl && seenLabels.length < 10) seenLabels.push(lbl.replace(/\s+/g, ' ').substring(0, 60));
+                            if (isDangerousFactoryReset(el)) continue;
+                            var lowLbl = lbl.toLowerCase();
+                            if (lowLbl.indexOf('reboot') >= 0 || lowLbl.indexOf('restart') >= 0 || lowLbl.indexOf('إعادة التشغيل') >= 0 || lowLbl.indexOf('اعادة التشغيل') >= 0) {
+                                btn = el;
+                                break;
+                            }
                         }
-                        btn.click();
-                        return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'click:' + (btn.id || btn.value || 'btnReboot') });
+                        if (!btn) {
+                            if (typeof w.Reboot === 'function') {
+                                w.Reboot();
+                                return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:Reboot' });
+                            }
+                            if (typeof w.Restart === 'function') {
+                                w.Restart();
+                                return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:Restart' });
+                            }
+                            if (typeof w.SubmitForm === 'function' && d.querySelector('#ResetForm, form[action*="reboot" i]')) {
+                                w.SubmitForm();
+                                return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:SubmitForm' });
+                            }
+                            return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_not_found', debugButtons: seenLabels });
+                        }
                     }
-                    if (typeof w.Reboot === 'function') {
-                        w.Reboot();
-                        return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:Reboot' });
+                    if (!__isBtnEnabled(btn, w)) {
+                        return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_disabled' });
                     }
-                    return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_not_found' });
+                    btn.click();
+                    return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'click:' + (btn.id || btn.value || btn.tagName) });
                 }
                 return JSON.stringify({ ok: false, submitted: false, pageFound: false, reason: 'not_on_reset_page' });
             } catch (e) {

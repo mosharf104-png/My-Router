@@ -42,6 +42,20 @@ object RouterSecurityHelper {
     }
 
     /**
+     * Validates a real public/CGNAT IPv4 address for WAN IP display.
+     * Rejects header labels (e.g. "MAC Address"), 0.0.0.0, and local 192.168.x.x addresses.
+     */
+    fun isValidWanIpv4(input: String?): Boolean {
+        val trimmed = input?.trim() ?: return false
+        val match = IPV4_REGEX.matchEntire(trimmed) ?: return false
+        val octets = match.groupValues.drop(1).mapNotNull { it.toIntOrNull() }
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return false
+        if (trimmed == "0.0.0.0" || octets[0] == 127) return false
+        if (octets[0] == 192 && octets[1] == 168) return false
+        return true
+    }
+
+    /**
      * Checks if a parsed URL host matches the configured gateway or a valid private LAN address.
      */
     fun isTrustedLocalHost(host: String?, expectedGateway: String): Boolean {
@@ -148,12 +162,34 @@ object RouterSecurityHelper {
     }
 
     /**
+     * Normalizes a DSL dB metric string (SNR Margin or Attenuation).
+     * Strips redundant "dB" units and converts Huawei TR-069 integer tenths-of-dB
+     * (e.g. "145" -> "14.5", since copper VDSL2 SNR/attenuation never uses 145 dB raw).
+     */
+    fun normalizeDbMetric(raw: String?): String? {
+        val clean = raw?.trim()?.replace(",", ".") ?: return null
+        if (clean.isEmpty() || clean == "null" || clean == "-" || clean == "--") return null
+        val match = Regex("-?\\d+(?:\\.\\d+)?").find(clean) ?: return null
+        val token = match.value
+        val hasDecimal = token.contains('.')
+        val num = token.toDoubleOrNull() ?: return null
+        val normalized = if (!hasDecimal && num in 51.0..600.0 && !clean.contains("db", ignoreCase = true)) {
+            num / 10.0
+        } else {
+            num
+        }
+        return if (normalized % 1.0 == 0.0) {
+            normalized.toInt().toString()
+        } else {
+            String.format(java.util.Locale.US, "%.1f", normalized)
+        }
+    }
+
+    /**
      * Evaluates DSL SNR Margin (Downstream) in dB into a clear Arabic health label.
      */
     fun evaluateSnrHealth(snrDownRaw: String?): String {
-        val number = snrDownRaw
-            ?.replace(",", ".")
-            ?.let { Regex("-?\\d+(\\.\\d+)?").find(it)?.value?.toDoubleOrNull() }
+        val number = normalizeDbMetric(snrDownRaw)?.toDoubleOrNull()
             ?: return "بانتظار القراءة"
         return when {
             number >= 12.0 -> "ممتاز"

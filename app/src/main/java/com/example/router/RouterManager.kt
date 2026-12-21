@@ -605,7 +605,10 @@ class RouterManager(private val context: Context) {
                 return if (v.isEmpty() || v == "null") null else v
             }
 
-            val snrDown = optNonBlank("snrDown")
+            val snrDown = optNonBlank("snrDown")?.let { RouterSecurityHelper.normalizeDbMetric(it) ?: it }
+            val snrUp = optNonBlank("snrUp")?.let { RouterSecurityHelper.normalizeDbMetric(it) ?: it }
+            val attDown = optNonBlank("attDown")?.let { RouterSecurityHelper.normalizeDbMetric(it) ?: it }
+            val attUp = optNonBlank("attUp")?.let { RouterSecurityHelper.normalizeDbMetric(it) ?: it }
             val prev = _liveRouterInfo.value
             val docsScanned = obj.optInt("docsScanned", 0)
             val rowsScanned = obj.optInt("rowsScanned", 0)
@@ -617,7 +620,7 @@ class RouterManager(private val context: Context) {
                 softwareVersion = optNonBlank("swVer") ?: prev.softwareVersion,
                 serialNumber = optNonBlank("serial") ?: prev.serialNumber,
                 uptime = optNonBlank("uptime") ?: prev.uptime,
-                wanIp = optNonBlank("wanIp") ?: prev.wanIp,
+                wanIp = optNonBlank("wanIp")?.takeIf { RouterSecurityHelper.isValidWanIpv4(it) } ?: prev.wanIp,
                 wanStatus = optNonBlank("wanStatus") ?: prev.wanStatus,
                 dslStatus = optNonBlank("dslStatus") ?: prev.dslStatus,
                 downstreamRateKbps = optNonBlank("downRate") ?: prev.downstreamRateKbps,
@@ -625,9 +628,9 @@ class RouterManager(private val context: Context) {
                 maxDownstreamKbps = optNonBlank("maxDown") ?: prev.maxDownstreamKbps,
                 maxUpstreamKbps = optNonBlank("maxUp") ?: prev.maxUpstreamKbps,
                 snrDownDb = snrDown ?: prev.snrDownDb,
-                snrUpDb = optNonBlank("snrUp") ?: prev.snrUpDb,
-                attenuationDownDb = optNonBlank("attDown") ?: prev.attenuationDownDb,
-                attenuationUpDb = optNonBlank("attUp") ?: prev.attenuationUpDb,
+                snrUpDb = snrUp ?: prev.snrUpDb,
+                attenuationDownDb = attDown ?: prev.attenuationDownDb,
+                attenuationUpDb = attUp ?: prev.attenuationUpDb,
                 lineHealthLabel = RouterSecurityHelper.evaluateSnrHealth(snrDown ?: prev.snrDownDb),
                 lastUpdatedAt = timestampNow(),
                 extractionNote = "تم فحص $docsScanned صفحة و$rowsScanned صف بيانات من جلسة الراوتر"
@@ -651,7 +654,8 @@ class RouterManager(private val context: Context) {
                                 name = d.optString("name").ifBlank { "جهاز $ip" },
                                 ipAddress = ip,
                                 macAddress = normMac,
-                                connectionType = d.optString("type").ifBlank { "غير محدد" }
+                                connectionType = d.optString("type").ifBlank { "غير محدد" },
+                                isActive = d.optBoolean("isActive", true)
                             )
                         )
                     }
@@ -725,10 +729,18 @@ class RouterManager(private val context: Context) {
             logMessage("تعذر تحديث الأجهزة (بيانات محفوظة قديمة): ${parseError ?: "page_not_found"}")
             return
         }
-        _connectedDevices.value = devices.distinctBy { RouterSecurityHelper.normalizeMac(it.macAddress) }
+        val deduped = devices
+            .groupBy { RouterSecurityHelper.normalizeMac(it.macAddress) }
+            .map { (normMac, entries) ->
+                val best = entries.firstOrNull { it.isActive } ?: entries.first()
+                best.copy(id = normMac, macAddress = normMac)
+            }
+            .sortedWith(compareByDescending<ConnectedDevice> { it.isActive }.thenBy { it.name.lowercase() })
+        _connectedDevices.value = deduped
         _devicesIsStale.value = false
         _devicesErrorMessage.value = null
-        logMessage("تم تحديث جدول الأجهزة المتصلة فعليًا: ${_connectedDevices.value.size} جهاز")
+        val activeCount = deduped.count { it.isActive }
+        logMessage("تم تحديث جدول الأجهزة المتصلة فعليًا: $activeCount متصل الآن من إجمالي ${deduped.size}")
     }
 
     /**

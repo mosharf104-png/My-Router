@@ -25,6 +25,7 @@ import com.example.router.RebootStage
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
+import com.example.router.RouterSecurityHelper
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
 
@@ -207,7 +208,7 @@ fun DashboardTab(
                     if (!actionStatus.isBusy) {
                         coroutineScope.launch {
                             routerManager.probeGateway(gateway)
-                            sessionEngine.refreshSection(RouterPageTarget.DEVICE_INFO)
+                            sessionEngine.refreshSection(RouterPageTarget.DSL_LINE)
                         }
                     }
                 },
@@ -221,16 +222,16 @@ fun DashboardTab(
             }
         }
 
-        // Real Router Info & VDSL2 Metrics Card
+        // Dedicated Always-Visible VDSL2 Speed & SNR Card
         Card(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().testTag("dashboard_dsl_metrics_card"),
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -238,16 +239,17 @@ fun DashboardTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Default.Insights, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("حالة الراوتر وخط VDSL2", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Icon(Icons.Default.Speed, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("السرعة وجودة الخط (VDSL2)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                    val healthColor = when {
+                        info.lineHealthLabel.startsWith("ممتاز") -> StatusOnline
+                        info.lineHealthLabel.startsWith("جيد") -> Band5Color
+                        info.lineHealthLabel.startsWith("ضعيف") -> StatusOffline
+                        else -> StatusWarning
                     }
                     Surface(
-                        color = when {
-                            info.lineHealthLabel.startsWith("ممتاز") -> StatusOnline.copy(alpha = 0.16f)
-                            info.lineHealthLabel.startsWith("جيد") -> Band5Color.copy(alpha = 0.16f)
-                            info.lineHealthLabel.startsWith("ضعيف") -> StatusOffline.copy(alpha = 0.16f)
-                            else -> StatusWarning.copy(alpha = 0.16f)
-                        },
+                        color = healthColor.copy(alpha = 0.16f),
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Text(
@@ -255,15 +257,66 @@ fun DashboardTab(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = when {
-                                info.lineHealthLabel.startsWith("ممتاز") -> StatusOnline
-                                info.lineHealthLabel.startsWith("جيد") -> Band5Color
-                                info.lineHealthLabel.startsWith("ضعيف") -> StatusOffline
-                                else -> StatusWarning
-                            }
+                            color = healthColor
                         )
                     }
                 }
+
+                // 2x2 Always-Visible Grid: Download, Upload, SNR Down, SNR Up
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LineSpeedTile(
+                        title = "سرعة التنزيل",
+                        value = formatSpeedPrimary(info.downstreamRateKbps),
+                        subtitle = formatSpeedSubtitle(info.downstreamRateKbps, info.maxDownstreamKbps),
+                        icon = Icons.Default.Download,
+                        tint = StatusOnline,
+                        modifier = Modifier.weight(1f).testTag("metric_download_speed")
+                    )
+                    LineSpeedTile(
+                        title = "سرعة الرفع",
+                        value = formatSpeedPrimary(info.upstreamRateKbps),
+                        subtitle = formatSpeedSubtitle(info.upstreamRateKbps, info.maxUpstreamKbps),
+                        icon = Icons.Default.Upload,
+                        tint = Band5Color,
+                        modifier = Modifier.weight(1f).testTag("metric_upload_speed")
+                    )
+                }
+
+                val snrDownColor = snrTintColor(info.snrDownDb)
+                val snrUpColor = snrTintColor(info.snrUpDb)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LineSpeedTile(
+                        title = "التشويش (SNR تنزيل)",
+                        value = formatSnrDb(info.snrDownDb),
+                        subtitle = info.attenuationDownDb?.let { "التوهين: $it dB" } ?: "كلما زاد كان أثبت",
+                        icon = Icons.Default.SignalCellularAlt,
+                        tint = snrDownColor,
+                        modifier = Modifier.weight(1f).testTag("metric_snr_down")
+                    )
+                    LineSpeedTile(
+                        title = "التشويش (SNR رفع)",
+                        value = formatSnrDb(info.snrUpDb),
+                        subtitle = info.attenuationUpDb?.let { "التوهين: $it dB" } ?: "هامش الضوضاء",
+                        icon = Icons.Default.SignalCellularAlt,
+                        tint = snrUpColor,
+                        modifier = Modifier.weight(1f).testTag("metric_snr_up")
+                    )
+                }
+
+                if (info.downstreamRateKbps == null && info.upstreamRateKbps == null && info.snrDownDb == null) {
+                    Text(
+                        text = "اضغط «فحص الخط» لقراءة سرعة التنزيل والرفع والتشويش (SNR) مباشرة من صفحة dslinfo.asp بالراوتر.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 val hasAnyLiveField = listOf(
@@ -272,42 +325,13 @@ fun DashboardTab(
                     info.downstreamRateKbps, info.upstreamRateKbps, info.snrDownDb
                 ).any { !it.isNullOrBlank() }
 
-                if (info.downstreamRateKbps != null || info.upstreamRateKbps != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        LineSpeedTile(
-                            title = "سرعة التنزيل",
-                            value = formatSpeedWithMbps(info.downstreamRateKbps),
-                            icon = Icons.Default.Download,
-                            tint = StatusOnline,
-                            modifier = Modifier.weight(1f)
-                        )
-                        LineSpeedTile(
-                            title = "سرعة الرفع",
-                            value = formatSpeedWithMbps(info.upstreamRateKbps),
-                            icon = Icons.Default.Upload,
-                            tint = Band5Color,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
                 if (!hasAnyLiveField) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    info.extractionNote?.takeIf { it.isNotBlank() }?.let { note ->
                         Text(
-                            text = "اضغط «تحديث كل البيانات» بالأعلى ليسحب التطبيق بيانات الخط (التنزيل والرفع والتشويش) ومعلومات الراوتر مباشرة.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "آخر فحص: $note",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
                         )
-                        info.extractionNote?.takeIf { it.isNotBlank() }?.let { note ->
-                            Text(
-                                text = "آخر فحص: $note",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
                     }
                 } else {
                     InfoRow("الطراز", info.routerModel ?: "Huawei DN8245V-56", Icons.Default.Router)
@@ -319,10 +343,8 @@ fun DashboardTab(
                     info.uptime?.let { InfoRow("مدة التشغيل", it, Icons.Default.Timer) }
                     info.maxDownstreamKbps?.let { InfoRow("أقصى سرعة تنزيل للخط", formatSpeedWithMbps(it), Icons.AutoMirrored.Filled.TrendingUp) }
                     info.maxUpstreamKbps?.let { InfoRow("أقصى سرعة رفع للخط", formatSpeedWithMbps(it), Icons.AutoMirrored.Filled.TrendingUp) }
-                    info.snrDownDb?.let { InfoRow("هامش التشويش تنزيل (SNR Down)", "$it dB", Icons.Default.SignalCellularAlt) }
-                    info.snrUpDb?.let { InfoRow("هامش التشويش رفع (SNR Up)", "$it dB", Icons.Default.SignalCellularAlt) }
-                    info.attenuationDownDb?.let { InfoRow("التوهين تنزيل (Attenuation Down)", "$it dB", Icons.Default.Timeline) }
-                    info.attenuationUpDb?.let { InfoRow("التوهين رفع (Attenuation Up)", "$it dB", Icons.Default.Timeline) }
+                    info.attenuationDownDb?.let { InfoRow("التوهين تنزيل (Attenuation Down)", "${formatSnrDb(it)}", Icons.Default.Timeline) }
+                    info.attenuationUpDb?.let { InfoRow("التوهين رفع (Attenuation Up)", "${formatSnrDb(it)}", Icons.Default.Timeline) }
                 }
             }
         }
@@ -514,6 +536,7 @@ fun InfoRow(
 private fun LineSpeedTile(
     title: String,
     value: String,
+    subtitle: String? = null,
     icon: ImageVector,
     tint: Color,
     modifier: Modifier = Modifier
@@ -525,22 +548,80 @@ private fun LineSpeedTile(
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-                Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
             }
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.ExtraBold,
-                color = tint
+                color = tint,
+                maxLines = 1
             )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
         }
+    }
+}
+
+private fun formatSpeedPrimary(raw: String?): String {
+    if (raw.isNullOrBlank()) return "—"
+    val clean = raw.trim()
+    val num = Regex("(\\d+(?:\\.\\d+)?)").find(clean)?.value?.toDoubleOrNull() ?: return clean
+    return if (clean.contains("mbps", ignoreCase = true)) {
+        String.format(java.util.Locale.US, "%.1f Mbps", num)
+    } else {
+        val mbps = num / 1000.0
+        if (mbps >= 1.0) {
+            String.format(java.util.Locale.US, "%.1f Mbps", mbps)
+        } else {
+            "${num.toLong()} kbps"
+        }
+    }
+}
+
+private fun formatSpeedSubtitle(currentRaw: String?, maxRaw: String?): String {
+    val curNum = currentRaw?.let { Regex("(\\d+(?:\\.\\d+)?)").find(it)?.value?.toDoubleOrNull() }
+    val maxNum = maxRaw?.let { Regex("(\\d+(?:\\.\\d+)?)").find(it)?.value?.toDoubleOrNull() }
+    return when {
+        curNum != null && maxNum != null -> {
+            val maxMbps = if (maxRaw?.contains("mbps", ignoreCase = true) == true) maxNum else maxNum / 1000.0
+            String.format(java.util.Locale.US, "%d kbps • أقصى %.1fM", curNum.toLong(), maxMbps)
+        }
+        curNum != null && currentRaw?.contains("mbps", ignoreCase = true) != true -> "${curNum.toLong()} kbps"
+        else -> "بانتظار القراءة"
+    }
+}
+
+private fun formatSnrDb(raw: String?): String {
+    val norm = RouterSecurityHelper.normalizeDbMetric(raw) ?: return "—"
+    return "$norm dB"
+}
+
+private fun snrTintColor(raw: String?): Color {
+    val num = RouterSecurityHelper.normalizeDbMetric(raw)?.toDoubleOrNull() ?: return StatusWarning
+    return when {
+        num >= 12.0 -> StatusOnline
+        num >= 7.0 -> Band5Color
+        num >= 5.0 -> StatusWarning
+        else -> StatusOffline
     }
 }
 
@@ -560,4 +641,3 @@ private fun formatSpeedWithMbps(raw: String?): String {
         }
     }
 }
-

@@ -199,8 +199,9 @@ sealed class RouterCommandResult {
  */
 enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val candidatePaths: List<String>) {
     HOME("لوحة الراوتر الرئيسية", listOf("status", "overview", "home", "index"), listOf("/index.asp", "/html/amp/wlaninfo/wlaninfo.asp", "/")),
-    DEVICE_INFO("معلومات الجهاز والخط", listOf("device info", "devinfo", "dsl", "vdsl", "line", "wan info"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/bbsp/common/getwanlist.asp", "/html/amp/dslinfo/dslinfo.asp", "/html/amp/common/getdslinfo.asp", "/html/amp/waninfo/waninfo.asp", "/html/amp/ethinfo/ethinfo.asp")),
-    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("user device", "dhcp", "lan device", "userdev", "lanuser"), listOf("/html/bbsp/common/GetLanUserDevInfo.asp", "/html/bbsp/userdevinfo/userdevinfo1.asp", "/html/bbsp/userdevinfo/userdevinfo.asp")),
+    DEVICE_INFO("معلومات الجهاز", listOf("device info", "devinfo"), listOf("/html/ssmp/deviceinfo/deviceinfo.asp", "/html/bbsp/waninfo/waninfo_tedata.asp")),
+    DSL_LINE("بيانات خط VDSL2 والسرعة", listOf("dslinfo", "dsl", "vdsl", "line"), listOf("/html/ssmp/deviceinfo/dslinfo.asp", "/html/bbsp/waninfo/waninfo_tedata.asp")),
+    CONNECTED_DEVICES("الأجهزة المتصلة", listOf("user device", "dhcp", "lan device", "userdev", "lanuser"), listOf("/html/bbsp/userdevinfo/userdevinfo1.asp", "/html/bbsp/common/GetLanUserDevInfo.asp")),
     WIFI_24("إعدادات واي فاي 2.4GHz", listOf("2.4g", "wlan basic", "wlaninfo"), listOf("/html/amp/wlanbasic/WlanBasic.asp?2G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
     WIFI_5("إعدادات واي فاي 5GHz", listOf("5g", "wlan5", "wlan basic", "wlaninfo"), listOf("/html/amp/wlanbasic/WlanBasic.asp?5G", "/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlaninfo/wlaninfo.asp")),
     GUEST_WIFI("شبكة الضيوف", listOf("guest", "ssid2"), listOf("/html/amp/wlanbasic/WlanGuest.asp", "/html/amp/wlanbasic/WlanBasic.asp")),

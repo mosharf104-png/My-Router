@@ -159,9 +159,11 @@ class HuaweiSessionEngine(
                 when {
                     low.contains("getlanuserdevinfo") -> {
                         val (found, devs, err) = HuaweiResponseParser.parseDevicesFromResponse(url, body)
-                        if (found && err == null) {
-                            lastDevicesTelemetryMs = System.currentTimeMillis()
-                            routerManager.applyConnectedDevicesExtraction(devs, true, null)
+                        if (found && err == null && (devs.isNotEmpty() || routerManager.connectedDevices.value.isEmpty())) {
+                            if (devs.isNotEmpty()) {
+                                lastDevicesTelemetryMs = System.currentTimeMillis()
+                                routerManager.applyConnectedDevicesExtraction(devs, true, null)
+                            }
                         }
                     }
                     low.contains("getwanlist") || low.contains("getdslinfo") -> {
@@ -731,16 +733,17 @@ class HuaweiSessionEngine(
                     RouterPageTarget.MAC_FILTER ->
                         low.contains("wlanmacfilter") || low.contains("macfilter")
                     RouterPageTarget.WIFI_5 ->
-                        (low.contains("wlanbasic") || low.contains("wlaninfo")) && !low.contains("wlanadv")
+                        (low.endsWith("wlanbasic.asp") || low.endsWith("wlaninfo.asp") || low.contains("wlanbasic.asp?5g")) &&
+                            !low.contains("wlanadv") && !low.contains("easymesh") && !low.contains("topo")
                     RouterPageTarget.WIFI_24 ->
-                        (low.contains("wlanbasic") || low.contains("wlaninfo")) && !low.contains("wlanadv")
+                        (low.endsWith("wlanbasic.asp") || low.endsWith("wlaninfo.asp") || low.contains("wlanbasic.asp?2g")) &&
+                            !low.contains("wlanadv") && !low.contains("easymesh") && !low.contains("topo")
                     RouterPageTarget.CONNECTED_DEVICES ->
-                        low.contains("getlanuserdevinfo") || low.contains("userdev") || low.contains("lanuser")
+                        low.contains("userdevinfo1") || low.contains("userdevinfo.asp")
+                    RouterPageTarget.DSL_LINE ->
+                        low.contains("dslinfo.asp") || low.contains("waninfo_tedata") || low.contains("waninfo.asp")
                     RouterPageTarget.DEVICE_INFO ->
-                        low.contains("deviceinfo") || low.contains("devinfo") ||
-                            low.contains("getwanlist") || low.contains("waninfo") ||
-                            low.contains("dsl") || low.contains("vdsl") ||
-                            low.contains("ethinfo") || low.contains("lineinfo")
+                        low.contains("deviceinfo.asp") || low.contains("waninfo_tedata")
                     else -> false
                 }
             }
@@ -748,8 +751,8 @@ class HuaweiSessionEngine(
         val cached = workingTargetPaths[target]
         val ordered = buildList {
             if (cached != null) add(cached)
-            addAll(dynamicMatches)
             addAll(target.candidatePaths)
+            addAll(dynamicMatches)
         }.distinct()
         return ordered.filterNot { path ->
             val clean = path.substringBefore("?")
@@ -810,36 +813,26 @@ class HuaweiSessionEngine(
                 discoverMenuRoutesUnlocked()
             }
 
-            val devInfoPaths = resolveCandidatePaths(RouterPageTarget.DEVICE_INFO).take(6)
-            val deviceListPaths = resolveCandidatePaths(RouterPageTarget.CONNECTED_DEVICES).take(3)
+            val devInfoPaths = resolveCandidatePaths(RouterPageTarget.DEVICE_INFO).take(2)
+            val dslPaths = resolveCandidatePaths(RouterPageTarget.DSL_LINE).take(2)
+            val deviceListPaths = resolveCandidatePaths(RouterPageTarget.CONNECTED_DEVICES).take(2)
             val wifi24Paths = resolveCandidatePaths(RouterPageTarget.WIFI_24).take(2)
             val wifi5Paths = resolveCandidatePaths(RouterPageTarget.WIFI_5).take(2)
             val macPaths = resolveCandidatePaths(RouterPageTarget.MAC_FILTER).take(2)
 
-            // Trigger confirmed DN8245V-56 POST telemetry endpoints (captured via onTelemetryResponse)
-            val postEndpoints = listOf(
-                "/html/bbsp/common/GetLanUserDevInfo.asp",
-                "/html/bbsp/common/getwanlist.asp"
-            ).filterNot { it in knownMissingPaths }
-            val hasFreshDevices = routerManager.connectedDevices.value.isNotEmpty() &&
-                (System.currentTimeMillis() - lastDevicesTelemetryMs) < 10_000L
-            if (postEndpoints.isNotEmpty() && !hasFreshDevices) {
-                evalJs(HuaweiJsScripts.buildPostTelemetryScript(postEndpoints), timeoutMs = 3_000)
-            }
-
-            // Deduplicated, focused union of unique read URLs (skips confirmed 404s!)
-            val uniqueFetchPaths = (devInfoPaths + wifi24Paths + wifi5Paths + macPaths)
+            // Focused, deduplicated parallel GET batch strictly over real WE Egypt DN8245V-56 pages
+            val uniqueFetchPaths = (dslPaths + devInfoPaths + macPaths + wifi24Paths)
                 .distinct()
                 .filterNot { it.substringBefore("?") in knownMissingPaths }
-                .take(8)
+                .take(6)
             routerManager.logMessage("بدء جلب متوازي لـ ${uniqueFetchPaths.size} مسار فريد")
 
-            evalJs(HuaweiJsScripts.buildStartConcurrentFetchScript(uniqueFetchPaths), timeoutMs = 3_500)
+            evalJs(HuaweiJsScripts.buildStartConcurrentFetchScript(uniqueFetchPaths), timeoutMs = 3_000)
             var batchJson = JSONObject()
-            val batchDeadline = System.currentTimeMillis() + 5_000L
+            val batchDeadline = System.currentTimeMillis() + 3_800L
             while (System.currentTimeMillis() < batchDeadline) {
                 delay(150)
-                val poll = parseJson(evalJs(HuaweiJsScripts.READ_CONCURRENT_FETCH_JS, timeoutMs = 2_500))
+                val poll = parseJson(evalJs(HuaweiJsScripts.READ_CONCURRENT_FETCH_JS, timeoutMs = 2_000))
                 if (!poll.optBoolean("pending", true)) {
                     batchJson = poll
                     break
@@ -851,7 +844,9 @@ class HuaweiSessionEngine(
             var gotMacFilter = false
             var gotWifi24 = routerManager.liveWifiBands.value.any { it.bandLabel == "2.4GHz" && !it.ssid.isNullOrBlank() }
             var gotWifi5 = routerManager.liveWifiBands.value.any { it.bandLabel == "5GHz" && !it.ssid.isNullOrBlank() }
-            var gotDslInfo = routerManager.liveRouterInfo.value.downstreamRateKbps != null
+            var gotDslInfo = routerManager.liveRouterInfo.value.downstreamRateKbps != null &&
+                routerManager.liveRouterInfo.value.upstreamRateKbps != null
+            var gotWanIp = RouterSecurityHelper.isValidWanIpv4(routerManager.liveRouterInfo.value.wanIp)
             var loginHits = 0
             var totalResponses = 0
 
@@ -872,12 +867,15 @@ class HuaweiSessionEngine(
                                 loginHits++
                                 continue
                             }
-                            if (path in devInfoPaths || path in wifi24Paths || path in wifi5Paths) {
+                            if (path in dslPaths || path in devInfoPaths || path in wifi24Paths || path in wifi5Paths) {
                                 HuaweiResponseParser.parseGenericMetricsToJson(path, text)?.let { json ->
                                     routerManager.applyExtractedRouterJson(json.toString())
-                                    if (json.has("downRate") || json.has("snrDown")) {
+                                    if (json.has("downRate") && json.has("upRate")) {
                                         gotDslInfo = true
-                                        workingTargetPaths[RouterPageTarget.DEVICE_INFO] = path
+                                        workingTargetPaths[RouterPageTarget.DSL_LINE] = path
+                                    }
+                                    if (RouterSecurityHelper.isValidWanIpv4(json.optString("wanIp"))) {
+                                        gotWanIp = true
                                     }
                                     if (json.has("wifi24Ssid")) {
                                         gotWifi24 = true
@@ -917,7 +915,21 @@ class HuaweiSessionEngine(
                 return RouterCommandResult.SessionExpired()
             }
 
-            // Targeted single-visit DOM fallback ONLY for sections that truly need live JS rendering
+            // Targeted single-visit DOM reads for exact DN8245V-56 pages that render via JS/tables
+            if (!gotDslInfo) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة سرعة التنزيل والرفع من dslinfo.asp...")
+                val res = visitAndExtractOnceUnlocked(base, RouterPageTarget.DSL_LINE, visitedInPass)
+                gotDslInfo = res is RouterCommandResult.Success
+            }
+            if (!gotWanIp && !visitedInPass.contains("/html/bbsp/waninfo/waninfo_tedata.asp")) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة عنوان WAN IP...")
+                loadUrlAndWaitReady("$base/html/bbsp/waninfo/waninfo_tedata.asp", timeoutMs = 6_000, hintSelector = "table")
+                visitedInPass.add("/html/bbsp/waninfo/waninfo_tedata.asp")
+                val wanRaw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS)
+                if (parseJson(wanRaw).optInt("extractedFieldsCount", 0) > 0) {
+                    routerManager.applyExtractedRouterJson(wanRaw)
+                }
+            }
             if (!gotMacFilter) {
                 routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة صفحة حظر MAC الحقيقية...")
                 val res = visitMacFilterOnceUnlocked(base, visitedInPass)
@@ -928,33 +940,28 @@ class HuaweiSessionEngine(
                 }
                 gotMacFilter = res is RouterCommandResult.Success
             }
-            if (!gotDslInfo) {
-                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة سرعة الخط ومعلومات DSL...")
-                val res = visitAndExtractOnceUnlocked(base, RouterPageTarget.DEVICE_INFO, visitedInPass)
-                gotDslInfo = res is RouterCommandResult.Success
-            }
-            if (!gotDevices && routerManager.connectedDevices.value.isEmpty()) {
-                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة جدول الأجهزة المتصلة...")
+            if (!gotDevices) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة جدول الأجهزة المتصلة الآن...")
                 val res = visitAndExtractOnceUnlocked(base, RouterPageTarget.CONNECTED_DEVICES, visitedInPass)
                 gotDevices = res is RouterCommandResult.Success
             }
             if (!gotWifi24 || !gotWifi5) {
                 routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة إعدادات الواي فاي...")
-                if (!gotWifi24) visitAndExtractOnceUnlocked(base, RouterPageTarget.WIFI_24, visitedInPass)
-                if (!gotWifi5) visitAndExtractOnceUnlocked(base, RouterPageTarget.WIFI_5, visitedInPass)
+                visitAndExtractOnceUnlocked(base, RouterPageTarget.WIFI_24, visitedInPass)
             }
 
             val elapsedMs = System.currentTimeMillis() - startedAt
             routerManager.setLastSyncDurationMs(elapsedMs)
 
-            val devCount = routerManager.connectedDevices.value.size
+            val allDevs = routerManager.connectedDevices.value
+            val activeDevs = allDevs.count { it.isActive }
             val bandCount = routerManager.liveWifiBands.value.size
             val ruleCount = routerManager.macFilterState.value.rules.size
             val info = routerManager.liveRouterInfo.value
             val hasCore = info.routerModel != null || info.softwareVersion != null ||
                 info.downstreamRateKbps != null || info.snrDownDb != null || info.wanIp != null
 
-            val summary = "تم السحب (${elapsedMs}ms): $devCount جهاز • $bandCount واي فاي • $ruleCount قاعدة حظر"
+            val summary = "تم السحب (${elapsedMs}ms): متصل الآن $activeDevs / الإجمالي ${allDevs.size} • $bandCount واي فاي • $ruleCount حظر"
             routerManager.logMessage(summary)
             return if (hasCore || gotDevices || gotMacFilter || bandCount > 0) {
                 routerManager.setActionStatus(isBusy = false, message = summary, markSuccess = true)
@@ -962,7 +969,7 @@ class HuaweiSessionEngine(
             } else {
                 val missMsg = "تم الاتصال بالجلسة لكن لم يتطابق هيكل الصفحات. افتح «سجل التشخيص» لمعرفة التفاصيل."
                 routerManager.setActionStatus(isBusy = false, message = missMsg, isError = true)
-                RouterCommandResult.Failed(missMsg, fallbackTarget = RouterPageTarget.DEVICE_INFO)
+                RouterCommandResult.Failed(missMsg, fallbackTarget = RouterPageTarget.DSL_LINE)
             }
         } catch (ce: CancellationException) {
             routerManager.setActionStatus(isBusy = false, message = "تم إلغاء عملية السحب.", isError = false)
@@ -1101,6 +1108,23 @@ class HuaweiSessionEngine(
             val devCountInPage = devArr?.length() ?: 0
             routerManager.logMessage("فحص $path -> pageFound=$pageFound حقول=$fieldsFound أجهزة=$devCountInPage صفوف=${obj.optInt("rowsScanned", 0)}")
 
+            if (target == RouterPageTarget.DSL_LINE || path.contains("dsl", ignoreCase = true)) {
+                val dn = obj.optString("downRate").takeIf { it.isNotBlank() && it != "null" } ?: "-"
+                val up = obj.optString("upRate").takeIf { it.isNotBlank() && it != "null" } ?: "-"
+                val snrD = obj.optString("snrDown").takeIf { it.isNotBlank() && it != "null" } ?: "-"
+                val snrU = obj.optString("snrUp").takeIf { it.isNotBlank() && it != "null" } ?: "-"
+                routerManager.logMessage("بيانات خط DSL ($path): تنزيل=$dn • رفع=$up • SNR تنزيل=$snrD • SNR رفع=$snrU")
+                if (dn == "-" && snrD == "-") {
+                    val lblArr = obj.optJSONArray("dslLabels")
+                    if (lblArr != null && lblArr.length() > 0) {
+                        val labels = (0 until lblArr.length()).map { lblArr.optString(it) }.filter { it.isNotBlank() }
+                        if (labels.isNotEmpty()) {
+                            routerManager.logMessage("عناوين جدول dslinfo.asp المرئية: ${labels.joinToString(" | ")}")
+                        }
+                    }
+                }
+            }
+
             // Prevent empty wrapper pages (like userdevinfo1.asp with 0 parsed rows) from wiping real cached devices!
             val safeToApply = raw != null && (
                 fieldsFound > 0 ||
@@ -1112,8 +1136,10 @@ class HuaweiSessionEngine(
                 if (fieldsFound >= 3) {
                     workingTargetPaths[target] = path
                 }
-                if (target != RouterPageTarget.DEVICE_INFO) break
-                if (obj.has("downRate") || obj.has("snrDown")) break
+                if (target != RouterPageTarget.DEVICE_INFO && target != RouterPageTarget.DSL_LINE) break
+                val hasDown = obj.optString("downRate").let { it.isNotBlank() && it != "null" }
+                val hasSnr = obj.optString("snrDown").let { it.isNotBlank() && it != "null" }
+                if (hasDown && hasSnr) break
             }
         }
 
@@ -1455,7 +1481,14 @@ class HuaweiSessionEngine(
                     val resObj = parseJson(evalJs(HuaweiJsScripts.TRIGGER_REBOOT_JS))
                     if (!resObj.optBoolean("pageFound", false)) continue
                     if (!resObj.optBoolean("submitted", false)) {
-                        val err = "تعذر تنفيذ إعادة التشغيل (${resObj.optString("reason")})"
+                        val dbg = resObj.optJSONArray("debugButtons")?.let { arr ->
+                            (0 until arr.length()).joinToString(" | ") { arr.optString(it) }
+                        }.orEmpty()
+                        if (dbg.isNotBlank()) {
+                            routerManager.logMessage("أزرار صفحة reset.asp المرئية: $dbg")
+                        }
+                        val err = "تعذر تنفيذ إعادة التشغيل (${resObj.optString("reason")})" +
+                            (if (dbg.isNotBlank()) " — الأزرار: $dbg" else "")
                         routerManager.setRebootProgress(RebootStage.FAILED, err)
                         return@withLock failWith(err, RouterPageTarget.REBOOT)
                     }

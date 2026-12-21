@@ -79,6 +79,11 @@ object HuaweiResponseParser {
                         if (!RouterSecurityHelper.isValidMacAddress(rawMac) || rawIp.isEmpty()) continue
                         val normMac = RouterSecurityHelper.normalizeMac(rawMac)
                         if (normMac == "00:00:00:00:00:00" || normMac == "FF:FF:FF:FF:FF:FF") continue
+                        val statusRaw = item.optString("DevStatus")
+                            .ifBlank { item.optString("Status") }
+                            .ifBlank { item.optString("State") }
+                            .lowercase()
+                        val isActive = !(statusRaw.contains("offline") || statusRaw.contains("inactive") || statusRaw.contains("disconnected") || statusRaw == "down" || statusRaw == "0")
                         if (seen.add(normMac)) {
                             val rawName = item.optString("HostName")
                                 .ifBlank { item.optString("Name") }
@@ -102,9 +107,13 @@ object HuaweiResponseParser {
                                     name = unescapeHuaweiJs(rawName) ?: "جهاز $rawIp",
                                     ipAddress = rawIp,
                                     macAddress = normMac,
-                                    connectionType = connType
+                                    connectionType = connType,
+                                    isActive = isActive
                                 )
                             )
+                        } else if (isActive) {
+                            val idx = result.indexOfFirst { it.macAddress == normMac }
+                            if (idx >= 0) result[idx] = result[idx].copy(isActive = true)
                         }
                     }
                     if (result.isNotEmpty() || arr.length() == 0) {
@@ -125,11 +134,14 @@ object HuaweiResponseParser {
             var mac = ""
             var port = ""
             var name = ""
+            var devStatus = ""
             for (v in args) {
                 if (ip.isEmpty() && IPV4_PRIVATE_REGEX.matches(v)) ip = v
                 else if (mac.isEmpty() && RouterSecurityHelper.isValidMacAddress(v)) {
                     val norm = RouterSecurityHelper.normalizeMac(v)
                     if (norm != "00:00:00:00:00:00" && norm != "FF:FF:FF:FF:FF:FF") mac = norm
+                } else if (devStatus.isEmpty() && Regex("^(online|offline|active|inactive|connected|disconnected)$", RegexOption.IGNORE_CASE).matches(v)) {
+                    devStatus = v.lowercase()
                 } else if (port.isEmpty() && Regex("ssid|wlan|lan|eth|wifi|5g|2\\.4", RegexOption.IGNORE_CASE).containsMatchIn(v)) {
                     port = v
                 } else if (
@@ -140,24 +152,31 @@ object HuaweiResponseParser {
                     name = v
                 }
             }
-            if (mac.isNotEmpty() && ip.isNotEmpty() && seen.add(mac)) {
-                val pLow = port.lowercase()
-                val connType = when {
-                    pLow.contains("5") || pLow.contains("wlan5") || pLow.contains("ssid5") -> "5GHz"
-                    pLow.contains("2.4") || pLow.contains("wlan1") || pLow.contains("ssid1") -> "2.4GHz"
-                    pLow.contains("wlan") || pLow.contains("ssid") || pLow.contains("wifi") -> "Wi-Fi"
-                    pLow.contains("lan") || pLow.contains("eth") -> "LAN"
-                    else -> "غير محدد"
-                }
-                result.add(
-                    ConnectedDevice(
-                        id = mac,
-                        name = unescapeHuaweiJs(name) ?: "جهاز $ip",
-                        ipAddress = ip,
-                        macAddress = mac,
-                        connectionType = connType
+            if (mac.isNotEmpty() && ip.isNotEmpty()) {
+                val isActive = !(devStatus == "offline" || devStatus == "inactive" || devStatus == "disconnected")
+                if (seen.add(mac)) {
+                    val pLow = port.lowercase()
+                    val connType = when {
+                        pLow.contains("5") || pLow.contains("wlan5") || pLow.contains("ssid5") -> "5GHz"
+                        pLow.contains("2.4") || pLow.contains("wlan1") || pLow.contains("ssid1") -> "2.4GHz"
+                        pLow.contains("wlan") || pLow.contains("ssid") || pLow.contains("wifi") -> "Wi-Fi"
+                        pLow.contains("lan") || pLow.contains("eth") -> "LAN"
+                        else -> "غير محدد"
+                    }
+                    result.add(
+                        ConnectedDevice(
+                            id = mac,
+                            name = unescapeHuaweiJs(name) ?: "جهاز $ip",
+                            ipAddress = ip,
+                            macAddress = mac,
+                            connectionType = connType,
+                            isActive = isActive
+                        )
                     )
-                )
+                } else if (isActive) {
+                    val idx = result.indexOfFirst { it.macAddress == mac }
+                    if (idx >= 0) result[idx] = result[idx].copy(isActive = true)
+                }
             }
         }
 
@@ -171,12 +190,13 @@ object HuaweiResponseParser {
                 val normMac = RouterSecurityHelper.normalizeMac(macHit)
                 if (normMac == "00:00:00:00:00:00" || normMac == "FF:FF:FF:FF:FF:FF") continue
                 val ipHit = IPV4_PRIVATE_REGEX.find(rowText)?.value ?: continue
+                val rLow = rowText.lowercase()
+                val isActive = !(rLow.contains("offline") || rLow.contains("inactive") || rLow.contains("disconnected"))
                 if (seen.add(normMac)) {
                     val cells = rowText.split("|").map { it.trim() }.filter { it.isNotEmpty() }
                     val nameCell = cells.firstOrNull {
                         it != macHit && it != ipHit && it.length in 2..42 && !it.all(Char::isDigit)
                     }
-                    val rLow = rowText.lowercase()
                     val connType = when {
                         rLow.contains("5g") || rLow.contains("wlan5") -> "5GHz"
                         rLow.contains("2.4") || rLow.contains("wlan1") || rLow.contains("ssid1") -> "2.4GHz"
@@ -190,9 +210,13 @@ object HuaweiResponseParser {
                             name = unescapeHuaweiJs(nameCell) ?: "جهاز $ipHit",
                             ipAddress = ipHit,
                             macAddress = normMac,
-                            connectionType = connType
+                            connectionType = connType,
+                            isActive = isActive
                         )
                     )
+                } else if (isActive) {
+                    val idx = result.indexOfFirst { it.macAddress == normMac }
+                    if (idx >= 0) result[idx] = result[idx].copy(isActive = true)
                 }
             }
         }
@@ -226,17 +250,74 @@ object HuaweiResponseParser {
         val swVer = matchGroup("(?:SoftwareVersion|swVer)\\s*[:=]\\s*[\"']([^\"']{3,60})[\"']")
         val serial = matchGroup("(?:SerialNumber|devSN|ontSN)\\s*[:=]\\s*[\"']([A-Za-z0-9\\-]{6,40})[\"']")
         val uptime = matchGroup("UpTime\\s*[:=]\\s*[\"']?(\\d{1,12})")?.let { "${it}s" }
-        val downRate = matchGroup("(?:DownstreamCurrRate|DownstreamLineRate|DownstreamActualDataRate|ActualDataRateDown|X_HW_DownstreamCurrRate|ds_rate|DownRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val upRate = matchGroup("(?:UpstreamCurrRate|UpstreamLineRate|UpstreamActualDataRate|ActualDataRateUp|X_HW_UpstreamCurrRate|us_rate|UpRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val maxDown = matchGroup("(?:DownstreamMaxRate|AttainableDataRateDown|MaxDownRate|DownstreamAttainableRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val maxUp = matchGroup("(?:UpstreamMaxRate|AttainableDataRateUp|MaxUpRate|UpstreamAttainableRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
-        val snrDown = matchGroup("(?:DownstreamNoiseMargin|NoiseMarginDown|SNRDown|DownSNR)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val snrUp = matchGroup("(?:UpstreamNoiseMargin|NoiseMarginUp|SNRUp|UpSNR)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val attDown = matchGroup("(?:DownstreamAttenuation|LineAttenuationDown|AttenuationDown|DownAttenuation)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val attUp = matchGroup("(?:UpstreamAttenuation|LineAttenuationUp|AttenuationUp|UpAttenuation)\\s*[:=]\\s*[\"']?([\\d.]{1,6})")
-        val dslStatus = matchGroup("(?:LinkStatus|DslStatus|X_HW_DslStatus|ConnectionStatus)\\s*[:=]\\s*[\"']([^\"']{2,32})[\"']")
-        val wanIpCand = matchGroup("(?:ExternalIPAddress|IPv4IPAddress|WanIP|IPAddress)\\s*[:=]\\s*[\"'](\\d{1,3}(?:\\.\\d{1,3}){3})[\"']")
-        val wanIp = wanIpCand?.takeIf { it != "0.0.0.0" && !it.startsWith("192.168.") && !it.startsWith("10.") }
+        var downRate = matchGroup("(?:DownstreamCurrRate|DownstreamLineRate|DownstreamActualDataRate|ActualDataRateDown|X_HW_DownstreamCurrRate|ds_rate|DownRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        var upRate = matchGroup("(?:UpstreamCurrRate|UpstreamLineRate|UpstreamActualDataRate|ActualDataRateUp|X_HW_UpstreamCurrRate|us_rate|UpRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        var maxDown = matchGroup("(?:DownstreamMaxRate|AttainableDataRateDown|MaxDownRate|DownstreamAttainableRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        var maxUp = matchGroup("(?:UpstreamMaxRate|AttainableDataRateUp|MaxUpRate|UpstreamAttainableRate)\\s*[:=]\\s*[\"']?(\\d{2,7})")
+        var snrDown = RouterSecurityHelper.normalizeDbMetric(
+            matchGroup("(?:DownstreamNoiseMargin|NoiseMarginDown|SNRDown|DownSNR)\\s*[:=]\\s*[\"']?(-?[\\d.]{1,6})")
+        )
+        var snrUp = RouterSecurityHelper.normalizeDbMetric(
+            matchGroup("(?:UpstreamNoiseMargin|NoiseMarginUp|SNRUp|UpSNR)\\s*[:=]\\s*[\"']?(-?[\\d.]{1,6})")
+        )
+        var attDown = RouterSecurityHelper.normalizeDbMetric(
+            matchGroup("(?:DownstreamAttenuation|LineAttenuationDown|AttenuationDown|DownAttenuation)\\s*[:=]\\s*[\"']?(-?[\\d.]{1,6})")
+        )
+        var attUp = RouterSecurityHelper.normalizeDbMetric(
+            matchGroup("(?:UpstreamAttenuation|LineAttenuationUp|AttenuationUp|UpAttenuation)\\s*[:=]\\s*[\"']?(-?[\\d.]{1,6})")
+        )
+        var dslStatus = matchGroup("(?:LinkStatus|DslStatus|X_HW_DslStatus|ConnectionStatus)\\s*[:=]\\s*[\"']([^\"']{2,32})[\"']")
+        var wanIp = matchGroup("(?:ExternalIPAddress|IPv4IPAddress|WanIP|IPAddress)\\s*[:=]\\s*[\"'](\\d{1,3}(?:\\.\\d{1,3}){3})[\"']")
+            ?.takeIf { RouterSecurityHelper.isValidWanIpv4(it) }
+
+        // HTML table fallback for Huawei DN8245V-56 dslinfo.asp & waninfo_tedata.asp (supports 3-col and 2-col rows)
+        val cellRegex = Regex("<(?:td|th)[^>]*>([\\s\\S]*?)</(?:td|th)>", RegexOption.IGNORE_CASE)
+        val numRegex = Regex("-?\\d+(?:\\.\\d+)?")
+        for (rowMatch in TABLE_ROW_REGEX.findAll(html)) {
+            val cells = cellRegex.findAll(rowMatch.groupValues[1])
+                .map { it.groupValues[1].replace(TAG_STRIP_REGEX, " ").replace("&nbsp;", " ").replace(Regex("\\s+"), " ").trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+            if (cells.size < 2) continue
+            val lbl = cells[0].lowercase()
+            if (cells.size >= 3) {
+                val n1 = numRegex.find(cells[1])?.value
+                val n2 = numRegex.find(cells[2])?.value
+                when {
+                    lbl.contains("actual rate") || lbl.contains("current rate") || lbl.contains("line rate") || lbl.contains("actual data rate") || lbl.contains("curr rate") -> {
+                        if (downRate == null && n1 != null) downRate = n1
+                        if (upRate == null && n2 != null) upRate = n2
+                    }
+                    lbl.contains("attainable") || lbl.contains("max rate") || lbl.contains("max data rate") -> {
+                        if (maxDown == null && n1 != null) maxDown = n1
+                        if (maxUp == null && n2 != null) maxUp = n2
+                    }
+                    lbl.contains("noise margin") || lbl.contains("snr") -> {
+                        if (snrDown == null && n1 != null) snrDown = RouterSecurityHelper.normalizeDbMetric(cells[1])
+                        if (snrUp == null && n2 != null) snrUp = RouterSecurityHelper.normalizeDbMetric(cells[2])
+                    }
+                    lbl.contains("attenuation") -> {
+                        if (attDown == null && n1 != null) attDown = RouterSecurityHelper.normalizeDbMetric(cells[1])
+                        if (attUp == null && n2 != null) attUp = RouterSecurityHelper.normalizeDbMetric(cells[2])
+                    }
+                }
+            } else {
+                val v = cells[1]
+                val n = numRegex.find(v)?.value
+                when {
+                    downRate == null && n != null && lbl.contains("downstream") && lbl.contains("rate") && !lbl.contains("max") && !lbl.contains("attain") -> downRate = n
+                    upRate == null && n != null && lbl.contains("upstream") && lbl.contains("rate") && !lbl.contains("max") && !lbl.contains("attain") -> upRate = n
+                    maxDown == null && n != null && lbl.contains("downstream") && (lbl.contains("max") || lbl.contains("attain")) -> maxDown = n
+                    maxUp == null && n != null && lbl.contains("upstream") && (lbl.contains("max") || lbl.contains("attain")) -> maxUp = n
+                    snrDown == null && n != null && lbl.contains("downstream") && (lbl.contains("snr") || lbl.contains("noise")) -> snrDown = RouterSecurityHelper.normalizeDbMetric(v)
+                    snrUp == null && n != null && lbl.contains("upstream") && (lbl.contains("snr") || lbl.contains("noise")) -> snrUp = RouterSecurityHelper.normalizeDbMetric(v)
+                    attDown == null && n != null && lbl.contains("downstream") && lbl.contains("attenuation") -> attDown = RouterSecurityHelper.normalizeDbMetric(v)
+                    attUp == null && n != null && lbl.contains("upstream") && lbl.contains("attenuation") -> attUp = RouterSecurityHelper.normalizeDbMetric(v)
+                    dslStatus == null && (lbl.contains("line status") || lbl.contains("dsl status") || lbl.contains("modulation")) -> dslStatus = v
+                    wanIp == null && (lbl.contains("wan ip") || lbl.contains("external ip")) && RouterSecurityHelper.isValidWanIpv4(v) -> wanIp = v
+                }
+            }
+        }
 
         val pathLow = path.lowercase()
         val is5g = pathLow.contains("?5g") || pathLow.contains("wlan5")
@@ -256,10 +337,10 @@ object HuaweiResponseParser {
             swVer?.let { put("swVer", it) }
             serial?.let { put("serial", it) }
             uptime?.let { put("uptime", it) }
-            downRate?.let { put("downRate", "$it kbps") }
-            upRate?.let { put("upRate", "$it kbps") }
-            maxDown?.let { put("maxDown", "$it kbps") }
-            maxUp?.let { put("maxUp", "$it kbps") }
+            downRate?.let { put("downRate", if (it.contains("kbps", true)) it else "$it kbps") }
+            upRate?.let { put("upRate", if (it.contains("kbps", true)) it else "$it kbps") }
+            maxDown?.let { put("maxDown", if (it.contains("kbps", true)) it else "$it kbps") }
+            maxUp?.let { put("maxUp", if (it.contains("kbps", true)) it else "$it kbps") }
             snrDown?.let { put("snrDown", it) }
             snrUp?.let { put("snrUp", it) }
             attDown?.let { put("attDown", it) }
