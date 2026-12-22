@@ -223,7 +223,11 @@ private fun WifiBandControlCard(
             if (band != null) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 band.hidden?.let { h ->
-                    InfoRow("الظهور", if (h) "مخفية" else "ظاهرة للجميع", Icons.Default.Visibility)
+                    InfoRow(
+                        label = "الظهور",
+                        value = if (h) "مخفية" else "ظاهرة للجميع",
+                        icon = if (h) Icons.Default.VisibilityOff else Icons.Default.Visibility
+                    )
                 }
                 band.channel?.let { ch -> InfoRow("القناة (Channel)", ch, Icons.Default.Tune) }
                 band.securityMode?.let { sec -> InfoRow("نوع الحماية", sec, Icons.Default.Shield) }

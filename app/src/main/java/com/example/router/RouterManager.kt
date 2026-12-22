@@ -31,6 +31,8 @@ import java.net.Socket
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 /**
  * Central engine managing real Wi-Fi network telemetry, LAN reachability probes,
@@ -85,6 +87,9 @@ class RouterManager(private val context: Context) {
 
     private val _macFilterState = MutableStateFlow(MacFilterState())
     val macFilterState: StateFlow<MacFilterState> = _macFilterState.asStateFlow()
+
+    private val _dnsDhcpConfig = MutableStateFlow(DnsDhcpConfig())
+    val dnsDhcpConfig: StateFlow<DnsDhcpConfig> = _dnsDhcpConfig.asStateFlow()
 
     private val _devicesIsStale = MutableStateFlow(false)
     val devicesIsStale: StateFlow<Boolean> = _devicesIsStale.asStateFlow()
@@ -678,28 +683,32 @@ class RouterManager(private val context: Context) {
             val pageBand = optNonBlank("wifiPageBand")
             val enabledFlag = if (obj.has("wifiEnabled") && !obj.isNull("wifiEnabled")) obj.optBoolean("wifiEnabled") else null
             val hiddenFlag = if (obj.has("wifiHidden") && !obj.isNull("wifiHidden")) obj.optBoolean("wifiHidden") else null
+            val hidden24Flag = if (obj.has("wifi24Hidden") && !obj.isNull("wifi24Hidden")) obj.optBoolean("wifi24Hidden") else null
+            val hidden5Flag = if (obj.has("wifi5Hidden") && !obj.isNull("wifi5Hidden")) obj.optBoolean("wifi5Hidden") else null
             val channelVal = optNonBlank("wifiChannel")
             val securityVal = optNonBlank("wifiSecurity")
 
             val bandsMap = _liveWifiBands.value.associateBy { it.bandLabel }.toMutableMap()
-            if (ssid24 != null || pageBand == "2.4GHz") {
+            if (ssid24 != null || pageBand == "2.4GHz" || hidden24Flag != null) {
                 val existing = bandsMap["2.4GHz"]
+                val resolvedHidden = hidden24Flag ?: if (pageBand == "2.4GHz" || pageBand == null) hiddenFlag else null
                 bandsMap["2.4GHz"] = LiveWifiBand(
                     bandLabel = "2.4GHz",
                     ssid = ssid24 ?: existing?.ssid,
                     enabled = if (pageBand == "2.4GHz" || pageBand == null) (enabledFlag ?: existing?.enabled) else existing?.enabled,
-                    hidden = if (pageBand == "2.4GHz" || pageBand == null) (hiddenFlag ?: existing?.hidden) else existing?.hidden,
+                    hidden = resolvedHidden ?: existing?.hidden,
                     channel = if (pageBand == "2.4GHz" || pageBand == null) (channelVal ?: existing?.channel) else existing?.channel,
                     securityMode = if (pageBand == "2.4GHz" || pageBand == null) (securityVal ?: existing?.securityMode) else existing?.securityMode
                 )
             }
-            if (ssid5 != null || pageBand == "5GHz") {
+            if (ssid5 != null || pageBand == "5GHz" || hidden5Flag != null) {
                 val existing = bandsMap["5GHz"]
+                val resolvedHidden = hidden5Flag ?: if (pageBand == "5GHz" || pageBand == null) hiddenFlag else null
                 bandsMap["5GHz"] = LiveWifiBand(
                     bandLabel = "5GHz",
                     ssid = ssid5 ?: existing?.ssid,
                     enabled = if (pageBand == "5GHz" || pageBand == null) (enabledFlag ?: existing?.enabled) else existing?.enabled,
-                    hidden = if (pageBand == "5GHz" || pageBand == null) (hiddenFlag ?: existing?.hidden) else existing?.hidden,
+                    hidden = resolvedHidden ?: existing?.hidden,
                     channel = if (pageBand == "5GHz" || pageBand == null) (channelVal ?: existing?.channel) else existing?.channel,
                     securityMode = if (pageBand == "5GHz" || pageBand == null) (securityVal ?: existing?.securityMode) else existing?.securityMode
                 )
@@ -831,32 +840,145 @@ class RouterManager(private val context: Context) {
         }
     }
 
+    fun markDnsDhcpStale(reason: String) {
+        _dnsDhcpConfig.value = _dnsDhcpConfig.value.copy(
+            isStale = true,
+            errorMessage = reason
+        )
+    }
+
     /**
-     * Real Ping utility with strict input sanitization and timeout handling.
+     * Parses real DNS & DHCP configuration extracted from dhcp2.asp / lanaddress.asp.
      */
-    suspend fun runRealPing(targetHost: String): String = withContext(Dispatchers.IO) {
+    fun applyDnsDhcpExtraction(rawJson: String?, sourcePath: String? = null): DnsDhcpConfig {
+        if (rawJson.isNullOrBlank() || rawJson == "null") {
+            markDnsDhcpStale("لم تُرجع صفحة DHCP/DNS أي بيانات")
+            return _dnsDhcpConfig.value
+        }
+        return try {
+            val cleaned = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+                org.json.JSONTokener(rawJson).nextValue()?.toString() ?: ""
+            } else rawJson
+            val obj = JSONObject(cleaned)
+            val pageFound = obj.optBoolean("pageFound", false)
+            val parseError = obj.optString("parseError", "").takeIf { it.isNotBlank() && it != "null" }
+            if (!pageFound || parseError != null) {
+                val err = parseError ?: "صفحة إعدادات DHCP/DNS غير موجودة في هذا الإصدار"
+                markDnsDhcpStale(err)
+                return _dnsDhcpConfig.value
+            }
+            fun optClean(key: String): String? =
+                obj.optString(key, "").trim().takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+
+            val prev = _dnsDhcpConfig.value
+            val enabledVal = if (obj.has("dhcpEnabled") && !obj.isNull("dhcpEnabled")) obj.optBoolean("dhcpEnabled") else prev.dhcpEnabled
+            val updated = DnsDhcpConfig(
+                pageFound = true,
+                isStale = false,
+                sourcePath = sourcePath ?: optClean("pageUrl") ?: prev.sourcePath,
+                errorMessage = null,
+                lanIp = optClean("lanIp") ?: prev.lanIp,
+                subnetMask = optClean("subnetMask") ?: prev.subnetMask,
+                dhcpEnabled = enabledVal,
+                startIp = optClean("startIp") ?: prev.startIp,
+                endIp = optClean("endIp") ?: prev.endIp,
+                leaseTime = optClean("leaseTime") ?: prev.leaseTime,
+                primaryDns = optClean("primaryDns") ?: prev.primaryDns,
+                secondaryDns = optClean("secondaryDns") ?: prev.secondaryDns,
+                dnsSupported = obj.optBoolean("dnsSupported", false) || prev.dnsSupported,
+                dhcpSupported = obj.optBoolean("dhcpSupported", false) || prev.dhcpSupported,
+                lastUpdatedAt = timestampNow()
+            )
+            _dnsDhcpConfig.value = updated
+            logMessage(
+                "تمت قراءة DHCP/DNS فعليًا: enabled=${updated.dhcpEnabled} pool=${updated.startIp ?: "-"}-${updated.endIp ?: "-"} dns=${updated.primaryDns ?: "-"}/${updated.secondaryDns ?: "-"}"
+            )
+            updated
+        } catch (e: Exception) {
+            markDnsDhcpStale("خطأ تحليل DHCP/DNS: ${e.localizedMessage ?: "غير معروف"}")
+            _dnsDhcpConfig.value
+        }
+    }
+
+    /**
+     * Real Ping utility with strict input sanitization, bounded ICMP timeout,
+     * and Wi-Fi-bound TCP handshake latency fallback when SELinux/OEM blocks /system/bin/ping.
+     */
+    suspend fun runRealPing(targetHost: String): PingResult = withContext(Dispatchers.IO) {
         val cleanHost = targetHost.trim()
         if (!RouterSecurityHelper.isValidPingTarget(cleanHost)) {
-            return@withContext "خطأ: أدخل عنوان IP أو اسم نطاق صحيح بدون رموز أو مسافات."
+            return@withContext PingResult(
+                target = cleanHost,
+                reachable = false,
+                methodLabel = "تحقق الإدخال",
+                sent = 0,
+                received = 0,
+                lossPercent = 100,
+                summaryText = "أدخل عنوان IP أو اسم نطاق صحيح بدون رموز أو مسافات.",
+                rawOutput = ""
+            )
         }
         logMessage("تنفيذ اختبار Ping حقيقي إلى $cleanHost...")
 
+        var resolvedIp: String? = null
+        try {
+            resolvedIp = InetAddress.getByName(cleanHost).hostAddress
+        } catch (e: Exception) {
+            logMessage("تعذر حل اسم النطاق $cleanHost: ${e.localizedMessage}")
+        }
+
+        val icmpResult = runIcmpPing(cleanHost, resolvedIp)
+        if (icmpResult != null && (icmpResult.received > 0 || icmpResult.rawOutput.contains("packets transmitted"))) {
+            // If ICMP got 0 replies on Android Wi-Fi (some routers/OEMs block ICMP), verify via real TCP handshake before declaring unreachable
+            if (icmpResult.received == 0) {
+                val tcpCheck = runTcpPingFallback(cleanHost, resolvedIp)
+                if (tcpCheck.reachable) {
+                    logMessage("انتهى فحص Ping إلى $cleanHost عبر ${tcpCheck.methodLabel}: ${tcpCheck.summaryText}")
+                    return@withContext tcpCheck
+                }
+            }
+            logMessage("انتهى فحص Ping إلى $cleanHost عبر ${icmpResult.methodLabel}: ${icmpResult.summaryText}")
+            return@withContext icmpResult
+        }
+
+        val tcpResult = runTcpPingFallback(cleanHost, resolvedIp)
+        logMessage("انتهى فحص Ping إلى $cleanHost عبر ${tcpResult.methodLabel}: ${tcpResult.summaryText}")
+        return@withContext tcpResult
+    }
+
+    private fun runIcmpPing(cleanHost: String, resolvedIp: String?): PingResult? {
         var process: Process? = null
-        return@withContext try {
-            process = ProcessBuilder("/system/bin/ping", "-c", "3", "-W", "2", cleanHost)
+        return try {
+            process = ProcessBuilder("/system/bin/ping", "-c", "4", "-W", "2", cleanHost)
                 .redirectErrorStream(true)
                 .start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            val exitCode = process.waitFor()
-            if (output.isNotBlank()) {
-                logMessage("انتهى فحص Ping إلى $cleanHost (رمز الخروج: $exitCode)")
-                output.trim()
+            val outBuilder = StringBuilder()
+            val readerThread = Thread {
+                try {
+                    process.inputStream.bufferedReader().use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null && outBuilder.length < 4096) {
+                            outBuilder.appendLine(line)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            readerThread.start()
+            val finished = process.waitFor(10, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+            }
+            readerThread.join(500)
+            val raw = outBuilder.toString().trim()
+            if (raw.isBlank() || raw.contains("not permitted", true) || raw.contains("permission denied", true)) {
+                null
             } else {
-                fallbackReachabilityPing(cleanHost)
+                parseIcmpPingOutput(cleanHost, resolvedIp, raw)
             }
         } catch (e: Exception) {
-            logMessage("تعذر تنفيذ أمر ping المباشر، يتم استخدام InetAddress: ${e.localizedMessage}")
-            fallbackReachabilityPing(cleanHost)
+            logMessage("تعذر تنفيذ أمر ping المباشر، يتم التبديل إلى فحص TCP: ${e.localizedMessage}")
+            null
         } finally {
             try {
                 process?.destroy()
@@ -865,19 +987,118 @@ class RouterManager(private val context: Context) {
         }
     }
 
-    private fun fallbackReachabilityPing(cleanHost: String): String {
-        return try {
-            val start = System.currentTimeMillis()
-            val reachable = InetAddress.getByName(cleanHost).isReachable(3000)
-            val duration = System.currentTimeMillis() - start
-            if (reachable) {
-                "الخادم $cleanHost متاح (زمن الاستجابة التقريبي: ${duration}ms)."
-            } else {
-                "تعذر الوصول إلى $cleanHost خلال 3 ثوانٍ."
-            }
-        } catch (e: Exception) {
-            "فشل الفحص الشبكي: ${e.localizedMessage}"
+    internal fun parseIcmpPingOutput(target: String, resolvedIp: String?, rawOutput: String): PingResult {
+        val statsMatch = Regex("(\\d+)\\s+packets transmitted,\\s*(\\d+)\\s+(?:packets\\s+)?received.*?(?:(\\d+(?:\\.\\d+)?)%\\s+packet loss)?", RegexOption.IGNORE_CASE)
+            .find(rawOutput)
+        val rttMatch = Regex("min/avg/max(?:/mdev)?\\s*=\\s*([\\d.]+)/([\\d.]+)/([\\d.]+)", RegexOption.IGNORE_CASE)
+            .find(rawOutput)
+        val perPacketTimes = Regex("time[=<]([\\d.]+)\\s*ms", RegexOption.IGNORE_CASE)
+            .findAll(rawOutput)
+            .mapNotNull { it.groupValues[1].toDoubleOrNull() }
+            .toList()
+
+        val sent = statsMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: if (perPacketTimes.isNotEmpty()) perPacketTimes.size else 4
+        val received = statsMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: perPacketTimes.size
+        val loss = statsMatch?.groupValues?.getOrNull(3)?.toDoubleOrNull()?.roundToInt()
+            ?: if (sent > 0) (((sent - received) * 100.0) / sent).roundToInt() else 100
+        val minMs = rttMatch?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: perPacketTimes.minOrNull()
+        val avgMs = rttMatch?.groupValues?.getOrNull(2)?.toDoubleOrNull() ?: perPacketTimes.takeIf { it.isNotEmpty() }?.average()
+        val maxMs = rttMatch?.groupValues?.getOrNull(3)?.toDoubleOrNull() ?: perPacketTimes.maxOrNull()
+        val ipFromPing = resolvedIp ?: Regex("\\((\\d{1,3}(?:\\.\\d{1,3}){3})\\)").find(rawOutput)?.groupValues?.getOrNull(1)
+        val reachable = received > 0
+        val summary = if (reachable && avgMs != null) {
+            "متاح • استلام $received/$sent • فقد $loss% • المتوسط ${String.format(Locale.US, "%.1f", avgMs)}ms"
+        } else {
+            "غير مستجيب • استلام $received/$sent • فقد $loss%"
         }
+        return PingResult(
+            target = target,
+            resolvedIp = ipFromPing,
+            reachable = reachable,
+            methodLabel = "ICMP Ping",
+            sent = sent,
+            received = received,
+            lossPercent = loss.coerceIn(0, 100),
+            minMs = minMs,
+            avgMs = avgMs,
+            maxMs = maxMs,
+            summaryText = summary,
+            rawOutput = rawOutput
+        )
+    }
+
+    private fun runTcpPingFallback(cleanHost: String, resolvedIp: String?): PingResult {
+        val targetIp = resolvedIp ?: cleanHost
+        val isLan = RouterSecurityHelper.isValidPrivateLanIp(targetIp)
+        val ports = if (isLan) listOf(443, 80, 53) else listOf(443, 53, 80)
+        val factory = wifiNetwork?.socketFactory
+        val activePort = ports.firstOrNull { port ->
+            val socket = try { factory?.createSocket() ?: Socket() } catch (_: Exception) { Socket() }
+            try {
+                socket.connect(InetSocketAddress(targetIp, port), 1500)
+                true
+            } catch (_: Exception) {
+                false
+            } finally {
+                try { socket.close() } catch (_: Exception) {}
+            }
+        }
+
+        if (activePort == null) {
+            return PingResult(
+                target = cleanHost,
+                resolvedIp = resolvedIp,
+                reachable = false,
+                methodLabel = "فحص TCP (منافذ ${ports.joinToString("/")})",
+                sent = 4,
+                received = 0,
+                lossPercent = 100,
+                summaryText = if (resolvedIp == null) "تعذر العثور على عنوان IP للنطاق $cleanHost." else "غير مستجيب عبر ICMP أو منافذ TCP (${ports.joinToString("/")}).",
+                rawOutput = "تعذر الاتصال بـ $targetIp خلال مهلة 1500ms لكل منفذ."
+            )
+        }
+
+        val samples = mutableListOf<Double>()
+        val lines = mutableListOf<String>()
+        val count = 4
+        for (i in 1..count) {
+            val socket = try { factory?.createSocket() ?: Socket() } catch (_: Exception) { Socket() }
+            val startNs = System.nanoTime()
+            try {
+                socket.connect(InetSocketAddress(targetIp, activePort), 2000)
+                val rttMs = (System.nanoTime() - startNs) / 1_000_000.0
+                samples.add(rttMs)
+                lines.add("الطلب #$i إلى $targetIp:$activePort — زمن الاستجابة ${String.format(Locale.US, "%.1f", rttMs)} ms")
+            } catch (_: Exception) {
+                lines.add("الطلب #$i إلى $targetIp:$activePort — انتهت المهلة")
+            } finally {
+                try { socket.close() } catch (_: Exception) {}
+            }
+        }
+        val received = samples.size
+        val loss = (((count - received) * 100.0) / count).roundToInt()
+        val minMs = samples.minOrNull()
+        val avgMs = samples.takeIf { it.isNotEmpty() }?.average()
+        val maxMs = samples.maxOrNull()
+        val summary = if (received > 0 && avgMs != null) {
+            "متاح • استلام $received/$count • فقد $loss% • المتوسط ${String.format(Locale.US, "%.1f", avgMs)}ms"
+        } else {
+            "غير مستجيب • استلام $received/$count • فقد $loss%"
+        }
+        return PingResult(
+            target = cleanHost,
+            resolvedIp = resolvedIp,
+            reachable = received > 0,
+            methodLabel = "TCP Ping (منفذ $activePort)",
+            sent = count,
+            received = received,
+            lossPercent = loss.coerceIn(0, 100),
+            minMs = minMs,
+            avgMs = avgMs,
+            maxMs = maxMs,
+            summaryText = summary,
+            rawOutput = lines.joinToString("\n")
+        )
     }
 
     fun saveCredentials(host: String, username: String, password: String): Boolean {
@@ -926,6 +1147,7 @@ class RouterManager(private val context: Context) {
         _liveWifiBands.value = emptyList()
         _macFilterRules.value = emptyList()
         _macFilterState.value = MacFilterState()
+        _dnsDhcpConfig.value = DnsDhcpConfig()
         _pendingDeviceMac.value = null
         _capturedNetworkEvents.value = emptyList()
         _rebootProgress.value = RebootProgress()

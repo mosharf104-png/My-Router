@@ -482,4 +482,104 @@ class RouterCommandLogicTest {
         assertEquals("5.9", json?.getString("attUp"))
         assertEquals("Up", json?.getString("dslStatus"))
     }
+
+    @Test
+    fun `parseGenericMetricsToJson detects hidden Wi-Fi without inverting HideBroadcast`() {
+        val hideCbHtml = """
+            <html><body>
+              <input type="checkbox" id="wlHideBroadcast" name="wlHideBroadcast" checked="checked" />
+              <script>var ssid = "MyHiddenWE";</script>
+            </body></html>
+        """.trimIndent()
+        val cbJson = HuaweiResponseParser.parseGenericMetricsToJson("/html/amp/wlanbasic/WlanBasic.asp?2G", hideCbHtml)
+        assertTrue(cbJson?.getBoolean("wifiHidden") == true)
+        assertTrue(cbJson?.getBoolean("wifi24Hidden") == true)
+
+        val advDisabledHtml = """
+            <html>
+              <script>var SSIDAdvertisementEnabled = 0; var ssid = "Hidden5G";</script>
+            </html>
+        """.trimIndent()
+        val advJson = HuaweiResponseParser.parseGenericMetricsToJson("/html/amp/wlanbasic/WlanBasic.asp?5G", advDisabledHtml)
+        assertTrue(advJson?.getBoolean("wifiHidden") == true)
+        assertTrue(advJson?.getBoolean("wifi5Hidden") == true)
+
+        val tableHtml = """
+            <table>
+              <tr><td>SSID Broadcast</td><td>Disabled</td></tr>
+            </table>
+        """.trimIndent()
+        val tblJson = HuaweiResponseParser.parseGenericMetricsToJson("/html/amp/wlaninfo/wlaninfo.asp", tableHtml)
+        assertTrue(tblJson?.getBoolean("wifiHidden") == true)
+    }
+
+    @Test
+    fun `parseIcmpPingOutput extracts final stats for reachable and unreachable targets`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = RouterManager(context)
+        try {
+            val okRaw = """
+                PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.
+                64 bytes from 8.8.8.8: icmp_seq=1 ttl=115 time=31.2 ms
+                64 bytes from 8.8.8.8: icmp_seq=2 ttl=115 time=34.8 ms
+                64 bytes from 8.8.8.8: icmp_seq=3 ttl=115 time=33.0 ms
+                64 bytes from 8.8.8.8: icmp_seq=4 ttl=115 time=35.4 ms
+                --- 8.8.8.8 ping statistics ---
+                4 packets transmitted, 4 received, 0% packet loss, time 3004ms
+                rtt min/avg/max/mdev = 31.2/33.6/35.4/1.6 ms
+            """.trimIndent()
+            val okRes = manager.parseIcmpPingOutput("8.8.8.8", "8.8.8.8", okRaw)
+            assertTrue(okRes.reachable)
+            assertEquals(4, okRes.sent)
+            assertEquals(4, okRes.received)
+            assertEquals(0, okRes.lossPercent)
+            assertEquals(33.6, okRes.avgMs ?: 0.0, 0.01)
+
+            val failRaw = """
+                PING 10.255.255.1 (10.255.255.1) 56(84) bytes of data.
+                --- 10.255.255.1 ping statistics ---
+                4 packets transmitted, 0 received, 100% packet loss, time 3050ms
+            """.trimIndent()
+            val failRes = manager.parseIcmpPingOutput("10.255.255.1", "10.255.255.1", failRaw)
+            assertFalse(failRes.reachable)
+            assertEquals(0, failRes.received)
+            assertEquals(100, failRes.lossPercent)
+        } finally {
+            manager.dispose()
+        }
+    }
+
+    @Test
+    fun `applyDnsDhcpExtraction and isValidIpv4 parse router DHCP DNS config cleanly`() {
+        assertTrue(RouterSecurityHelper.isValidIpv4("1.1.1.1"))
+        assertTrue(RouterSecurityHelper.isValidIpv4("8.8.8.8"))
+        assertFalse(RouterSecurityHelper.isValidIpv4("999.1.1.1"))
+        assertFalse(RouterSecurityHelper.isValidIpv4("invalid-ip"))
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = RouterManager(context)
+        try {
+            val payload = JSONObject()
+                .put("pageFound", true)
+                .put("dhcpEnabled", true)
+                .put("startIp", "192.168.1.2")
+                .put("endIp", "192.168.1.254")
+                .put("leaseTime", "86400")
+                .put("primaryDns", "1.1.1.1")
+                .put("secondaryDns", "1.0.0.1")
+                .put("dnsSupported", true)
+                .put("dhcpSupported", true)
+                .toString()
+            val cfg = manager.applyDnsDhcpExtraction(payload, "/html/bbsp/dhcpservercfg/dhcp2.asp")
+            assertTrue(cfg.pageFound)
+            assertFalse(cfg.isStale)
+            assertEquals(true, cfg.dhcpEnabled)
+            assertEquals("192.168.1.2", cfg.startIp)
+            assertEquals("192.168.1.254", cfg.endIp)
+            assertEquals("1.1.1.1", cfg.primaryDns)
+            assertEquals("1.0.0.1", cfg.secondaryDns)
+        } finally {
+            manager.dispose()
+        }
+    }
 }

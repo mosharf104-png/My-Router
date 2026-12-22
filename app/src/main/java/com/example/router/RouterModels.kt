@@ -115,6 +115,45 @@ data class LiveWifiBand(
 )
 
 /**
+ * Real LAN/DHCP/DNS configuration read directly from the router's dhcp2.asp / lanaddress.asp pages.
+ */
+data class DnsDhcpConfig(
+    val pageFound: Boolean = false,
+    val isStale: Boolean = false,
+    val sourcePath: String? = null,
+    val errorMessage: String? = null,
+    val lanIp: String? = null,
+    val subnetMask: String? = null,
+    val dhcpEnabled: Boolean? = null,
+    val startIp: String? = null,
+    val endIp: String? = null,
+    val leaseTime: String? = null,
+    val primaryDns: String? = null,
+    val secondaryDns: String? = null,
+    val dnsSupported: Boolean = false,
+    val dhcpSupported: Boolean = false,
+    val lastUpdatedAt: String? = null
+)
+
+/**
+ * Structured result of a real Ping test (ICMP or Wi-Fi-bound TCP handshake fallback).
+ */
+data class PingResult(
+    val target: String,
+    val resolvedIp: String? = null,
+    val reachable: Boolean,
+    val methodLabel: String,
+    val sent: Int,
+    val received: Int,
+    val lossPercent: Int,
+    val minMs: Double? = null,
+    val avgMs: Double? = null,
+    val maxMs: Double? = null,
+    val summaryText: String,
+    val rawOutput: String
+)
+
+/**
  * Real MAC filter entry read from the router's MAC filter page.
  */
 data class MacFilterRule(

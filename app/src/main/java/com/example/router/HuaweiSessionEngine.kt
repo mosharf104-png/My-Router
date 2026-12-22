@@ -708,6 +708,7 @@ class HuaweiSessionEngine(
                     l.contains("dsl") || l.contains("vdsl") || l.contains("wan") ||
                         l.contains("deviceinfo") || l.contains("devinfo") ||
                         l.contains("userdev") || l.contains("macfilter") ||
+                        l.contains("dhcp") || l.contains("lanaddress") ||
                         l.contains("reset") || l.contains("reboot") || l.contains("restart") ||
                         l.contains("maintain") || l.contains("ssmp/")
                 }
@@ -754,6 +755,8 @@ class HuaweiSessionEngine(
                         low.contains("dslinfo.asp") || low.contains("waninfo_tedata") || low.contains("waninfo.asp")
                     RouterPageTarget.DEVICE_INFO ->
                         low.contains("deviceinfo.asp") || low.contains("waninfo_tedata")
+                    RouterPageTarget.DNS_LAN_DHCP ->
+                        low.contains("dhcp2") || low.contains("dhcpservercfg") || low.contains("lanaddress")
                     else -> false
                 }
             }
@@ -1005,10 +1008,10 @@ class HuaweiSessionEngine(
             routerManager.setExtracting(true)
             routerManager.setActionStatus(isBusy = true, message = "جارِ تحديث ${target.titleAr}...")
             try {
-                val res = if (target == RouterPageTarget.MAC_FILTER) {
-                    visitMacFilterOnceUnlocked(base, mutableSetOf())
-                } else {
-                    visitAndExtractOnceUnlocked(base, target, mutableSetOf())
+                val res = when (target) {
+                    RouterPageTarget.MAC_FILTER -> visitMacFilterOnceUnlocked(base, mutableSetOf())
+                    RouterPageTarget.DNS_LAN_DHCP -> visitDnsDhcpOnceUnlocked(base)
+                    else -> visitAndExtractOnceUnlocked(base, target, mutableSetOf())
                 }
                 when (res) {
                     is RouterCommandResult.Success ->
@@ -1514,6 +1517,179 @@ class HuaweiSessionEngine(
         "mac_filter_page_not_found" -> "تعذر الوصول إلى صفحة فلترة MAC داخل الراوتر."
         else -> "تعذر تنفيذ أمر MAC Filter: $reason"
     }
+
+    private suspend fun visitDnsDhcpOnceUnlocked(base: String): RouterCommandResult {
+        val paths = resolveCandidatePaths(RouterPageTarget.DNS_LAN_DHCP)
+        var anyFound = false
+        var primaryPath: String? = null
+        var loginHit = false
+        for (path in paths) {
+            val loaded = loadUrlAndWaitReady(
+                "$base$path",
+                timeoutMs = 10_000,
+                hintSelector = "#mainstartipaddr, #dhcpSrvType, #dnsMainPri, #ethIpAddress, input[id*='dhcp' i], input[id*='dns' i]"
+            )
+            if (loaded == null) continue
+            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
+            if (st.optString("status") == "login") {
+                loginHit = true
+                break
+            }
+            delay(300)
+            val raw = evalJs(HuaweiJsScripts.EXTRACT_DNS_DHCP_JS, timeoutMs = 4_000)
+            val obj = parseJson(raw)
+            if (obj.optBoolean("pageFound", false)) {
+                val cfg = routerManager.applyDnsDhcpExtraction(raw, sourcePath = path)
+                if (primaryPath == null && path.contains("dhcp", ignoreCase = true)) {
+                    primaryPath = path
+                    workingTargetPaths[RouterPageTarget.DNS_LAN_DHCP] = path
+                }
+                val dbg = obj.optJSONArray("debugInputs")?.let { arr ->
+                    (0 until arr.length()).joinToString(", ") { arr.optString(it) }
+                }.orEmpty()
+                if (!cfg.dnsSupported && !cfg.dhcpSupported && dbg.isNotBlank()) {
+                    routerManager.logMessage("حقول $path المكتشفة: $dbg")
+                }
+                anyFound = true
+            }
+        }
+        if (loginHit) return handleSessionExpired()
+        if (!anyFound) {
+            val err = "تعذر العثور على صفحة إعدادات DHCP/DNS داخل الراوتر."
+            routerManager.markDnsDhcpStale(err)
+            return RouterCommandResult.Failed(err, fallbackTarget = RouterPageTarget.DNS_LAN_DHCP)
+        }
+        val cfg = routerManager.dnsDhcpConfig.value
+        val msg = "تمت قراءة إعدادات الشبكة: DHCP ${if (cfg.dhcpEnabled == true) "مفعّل" else if (cfg.dhcpEnabled == false) "معطّل" else "غير محدد"}" +
+            (if (!cfg.primaryDns.isNullOrBlank()) " • DNS: ${cfg.primaryDns}" else "")
+        return RouterCommandResult.Success(msg)
+    }
+
+    /**
+     * Real in-app DNS & DHCP update executed directly inside the authenticated Huawei dhcp2.asp page.
+     * Validates all IPv4 inputs, submits the form, inspects alerts/HTTP status, and reloads to verify.
+     */
+    suspend fun applyDnsDhcpSettings(
+        dhcpEnabled: Boolean?,
+        startIp: String?,
+        endIp: String?,
+        leaseTime: String?,
+        primaryDns: String?,
+        secondaryDns: String?
+    ): RouterCommandResult = engineScope.async {
+        val cleanStart = startIp?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanEnd = endIp?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanLease = leaseTime?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanDns1 = primaryDns?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanDns2 = secondaryDns?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (cleanStart != null && !RouterSecurityHelper.isValidPrivateLanIp(cleanStart)) {
+            return@async RouterCommandResult.Failed("عنوان بداية DHCP غير صالح (مثال: 192.168.1.2).")
+        }
+        if (cleanEnd != null && !RouterSecurityHelper.isValidPrivateLanIp(cleanEnd)) {
+            return@async RouterCommandResult.Failed("عنوان نهاية DHCP غير صالح (مثال: 192.168.1.254).")
+        }
+        if (cleanDns1 != null && !RouterSecurityHelper.isValidIpv4(cleanDns1)) {
+            return@async RouterCommandResult.Failed("خادم DNS الأساسي غير صالح (مثال: 1.1.1.1).")
+        }
+        if (cleanDns2 != null && !RouterSecurityHelper.isValidIpv4(cleanDns2)) {
+            return@async RouterCommandResult.Failed("خادم DNS الثانوي غير صالح (مثال: 8.8.8.8).")
+        }
+        if (cleanLease != null && !cleanLease.all { it.isDigit() }) {
+            return@async RouterCommandResult.Failed("مدة الإيجار (Lease Time) يجب أن تكون أرقامًا فقط بالثواني.")
+        }
+
+        commandMutex.withLock {
+            val base = activeBase()
+            routerManager.setActionStatus(isBusy = true, message = "جارِ تطبيق إعدادات DNS و DHCP داخل الراوتر...")
+            lastJsAlert = null
+            allowScopedConfirmDialog = false
+            try {
+                val dhcpPaths = resolveCandidatePaths(RouterPageTarget.DNS_LAN_DHCP)
+                    .sortedByDescending { it.contains("dhcp", ignoreCase = true) }
+                for (path in dhcpPaths) {
+                    val loaded = loadUrlAndWaitReady(
+                        "$base$path",
+                        timeoutMs = 10_000,
+                        hintSelector = "#mainstartipaddr, #dhcpSrvType, #dnsMainPri, input[id*='dhcp' i], input[id*='dns' i]"
+                    )
+                    if (loaded == null) continue
+                    val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
+                    if (st.optString("status") == "login") return@withLock handleSessionExpired()
+
+                    delay(300)
+                    val preActionMs = System.currentTimeMillis()
+                    val resObj = parseJson(
+                        evalJs(
+                            HuaweiJsScripts.buildApplyDnsDhcpScript(
+                                dhcpEnabled = dhcpEnabled,
+                                startIp = cleanStart,
+                                endIp = cleanEnd,
+                                leaseTime = cleanLease,
+                                primaryDns = cleanDns1,
+                                secondaryDns = cleanDns2
+                            )
+                        )
+                    )
+                    if (!resObj.optBoolean("ok", false)) {
+                        val reason = resObj.optString("reason", "unknown")
+                        val skipped = resObj.optJSONArray("skipped")?.let { arr ->
+                            (0 until arr.length()).joinToString(", ") { arr.optString(it) }
+                        }.orEmpty()
+                        if (reason == "dhcp_form_not_found") continue
+
+                        // Log safe input metadata so WE-specific IDs can be diagnosed immediately if needed
+                        val diag = parseJson(evalJs(HuaweiJsScripts.EXTRACT_DNS_DHCP_JS, timeoutMs = 3_000))
+                        val dbgInps = diag.optJSONArray("debugInputs")?.let { arr ->
+                            (0 until arr.length()).joinToString(", ") { arr.optString(it) }
+                        }.orEmpty()
+                        if (dbgInps.isNotBlank()) routerManager.logMessage("حقول $path القابلة للتحقق: $dbgInps")
+
+                        val msg = when (reason) {
+                            "no_editable_fields" -> "لم تتطابق الحقول المطلوبة داخل هذا الإصدار ($skipped). افتح سجل التشخيص لمعرفة أسماء الحقول."
+                            "apply_button_disabled" -> "زر الحفظ (Apply) معطّل في صفحة الراوتر."
+                            "apply_button_not_found" -> "تم ملء الحقول لكن تعذر العثور على زر الحفظ داخل الراوتر."
+                            else -> "تعذر حفظ إعدادات DNS/DHCP: $reason"
+                        }
+                        return@withLock failWith(msg, RouterPageTarget.DNS_LAN_DHCP)
+                    }
+
+                    val changedArr = resObj.optJSONArray("changed")?.let { arr ->
+                        (0 until arr.length()).joinToString(", ") { arr.optString(it) }
+                    }.orEmpty()
+                    routerManager.logMessage("أُرسل تعديل DNS/DHCP via ${resObj.optString("method")} [$changedArr]")
+
+                    val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
+                    val alertErr = lastJsAlert?.trim().orEmpty()
+                    if (alertErr.isNotBlank()) {
+                        return@withLock failWith("رفض الراوتر التعديل: $alertErr", RouterPageTarget.DNS_LAN_DHCP)
+                    }
+                    if (captured != null && captured.status >= 400) {
+                        return@withLock failWith("رفض الراوتر الطلب (HTTP ${captured.status})", RouterPageTarget.DNS_LAN_DHCP)
+                    }
+
+                    // Reload dhcp2.asp to confirm saved values directly from the router
+                    loadUrlAndWaitReady("$base$path", timeoutMs = 8_000, hintSelector = "input[id*='dhcp' i], input[id*='dns' i]")
+                    delay(300)
+                    val verifyRaw = evalJs(HuaweiJsScripts.EXTRACT_DNS_DHCP_JS, timeoutMs = 4_000)
+                    routerManager.applyDnsDhcpExtraction(verifyRaw, sourcePath = path)
+
+                    val msg = "تم حفظ إعدادات الشبكة داخل الراوتر ($changedArr)"
+                    routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
+                    return@withLock RouterCommandResult.Success(msg)
+                }
+                failWith("تعذر العثور على نموذج تعديل DNS/DHCP داخل الراوتر.", RouterPageTarget.DNS_LAN_DHCP)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                failWith("خطأ أثناء حفظ DNS/DHCP: ${e.localizedMessage ?: "غير معروف"}", RouterPageTarget.DNS_LAN_DHCP)
+            } finally {
+                if (routerManager.actionStatus.value.isBusy) {
+                    routerManager.setActionStatus(isBusy = false, message = null)
+                }
+            }
+        }
+    }.also { activeJob = it }.await()
 
     suspend fun updateWifiSettings(
         bandLabel: String,

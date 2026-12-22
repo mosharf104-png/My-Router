@@ -56,6 +56,16 @@ object RouterSecurityHelper {
     }
 
     /**
+     * Strictly validates any IPv4 address (e.g. DNS servers like 1.1.1.1 / 8.8.8.8 or DHCP pool IPs).
+     */
+    fun isValidIpv4(input: String?): Boolean {
+        val trimmed = input?.trim() ?: return false
+        val match = IPV4_REGEX.matchEntire(trimmed) ?: return false
+        val octets = match.groupValues.drop(1).mapNotNull { it.toIntOrNull() }
+        return octets.size == 4 && octets.all { it in 0..255 }
+    }
+
+    /**
      * Checks if a parsed URL host matches the configured gateway or a valid private LAN address.
      */
     fun isTrustedLocalHost(host: String?, expectedGateway: String): Boolean {

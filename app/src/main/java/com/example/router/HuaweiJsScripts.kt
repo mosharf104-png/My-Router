@@ -1117,9 +1117,10 @@ object HuaweiJsScripts {
                     }
                 }
 
-                // Wi-Fi extraction from inputs, JS globals, and tables
+                // Wi-Fi extraction from inputs, JS globals, checkboxes, and tables
                 var wifi24 = null, wifi5 = null;
-                var wifiEnabled = null, wifiHidden = null, wifiChannel = null, wifiSecurity = null;
+                var wifiEnabled = null, wifiHidden = null, wifi24Hidden = null, wifi5Hidden = null;
+                var wifiChannel = null, wifiSecurity = null;
                 var is5gPage = urlLow.indexOf('?5g') >= 0 || urlLow.indexOf('wlan5') >= 0;
                 var is24Page = urlLow.indexOf('?2g') >= 0 || urlLow.indexOf('wlan2') >= 0;
 
@@ -1158,9 +1159,16 @@ object HuaweiJsScripts {
                                 var ev = wl.enable != null ? wl.enable : wl.Enable;
                                 wifiEnabled = (ev === 1 || ev === '1' || ev === true);
                             }
-                            if (wifiHidden === null && (wl.wlHide != null || wl.SSIDAdvertisementEnabled != null)) {
-                                if (wl.wlHide != null) wifiHidden = (wl.wlHide === 1 || wl.wlHide === '1' || wl.wlHide === true);
-                                else wifiHidden = (wl.SSIDAdvertisementEnabled === 0 || wl.SSIDAdvertisementEnabled === '0' || wl.SSIDAdvertisementEnabled === false);
+                            var objHidden = null;
+                            if (wl.wlHide != null) objHidden = (wl.wlHide === 1 || wl.wlHide === '1' || wl.wlHide === true);
+                            else if (wl.HideBroadcast != null) objHidden = (wl.HideBroadcast === 1 || wl.HideBroadcast === '1' || wl.HideBroadcast === true);
+                            else if (wl.HideSSID != null) objHidden = (wl.HideSSID === 1 || wl.HideSSID === '1' || wl.HideSSID === true);
+                            else if (wl.SSIDAdvertisementEnabled != null) objHidden = (wl.SSIDAdvertisementEnabled === 0 || wl.SSIDAdvertisementEnabled === '0' || wl.SSIDAdvertisementEnabled === false);
+                            else if (wl.broadcast != null) objHidden = (wl.broadcast === 0 || wl.broadcast === '0' || wl.broadcast === false);
+                            if (objHidden !== null) {
+                                if (is5 && wifi5Hidden === null) wifi5Hidden = objHidden;
+                                else if (!is5 && wifi24Hidden === null) wifi24Hidden = objHidden;
+                                if (wifiHidden === null) wifiHidden = objHidden;
                             }
                             if (!wifiChannel && (wl.channel || wl.Channel)) wifiChannel = String(wl.channel || wl.Channel);
                             if (!wifiSecurity && (wl.BeaconType || wl.WPAEncryptionModes)) wifiSecurity = String(wl.BeaconType || wl.WPAEncryptionModes);
@@ -1179,10 +1187,26 @@ object HuaweiJsScripts {
                     if (wifiEnabled === null && (cKey.indexOf('enablessid') >= 0 || cKey.indexOf('wl_enable') >= 0 || cKey.indexOf('wlenbl') >= 0 || cKey === 'enable')) {
                         wifiEnabled = cItem.checked;
                     }
-                    if (wifiHidden === null && (cKey.indexOf('hide') >= 0 || cKey.indexOf('broadcast') >= 0)) {
-                        wifiHidden = (cKey.indexOf('broadcast') >= 0) ? !cItem.checked : cItem.checked;
+                    // CRITICAL: Check 'hide' BEFORE 'broadcast' so #wlHideBroadcast / #HideBroadcast is NEVER inverted!
+                    if (wifiHidden === null && (cKey.indexOf('hide') >= 0 || cKey.indexOf('broadcast') >= 0 || cKey.indexOf('advertisement') >= 0)) {
+                        wifiHidden = (cKey.indexOf('hide') >= 0) ? cItem.checked : !cItem.checked;
                     }
                 }
+                // Check HTML table rows for visibility wording (handles wlaninfo.asp status rows)
+                var hideVal = findPairValue(['hide broadcast', 'hide ssid', 'hidden ssid', 'إخفاء الشبكة']);
+                if (wifiHidden === null && hideVal) {
+                    var hv = hideVal.toLowerCase().trim();
+                    if (hv === '1' || hv === 'yes' || hv === 'on' || hv === 'true' || hv === 'enabled' || hv === 'enable' || hv === 'hidden' || hv === 'مخفية' || hv === 'مخفي') wifiHidden = true;
+                    else if (hv === '0' || hv === 'no' || hv === 'off' || hv === 'false' || hv === 'disabled' || hv === 'disable' || hv === 'visible' || hv === 'ظاهرة') wifiHidden = false;
+                }
+                var bcVal = findPairValue(['ssid advertisement', 'ssid broadcast', 'broadcast ssid', 'enable broadcast']);
+                if (wifiHidden === null && bcVal) {
+                    var bv = bcVal.toLowerCase().trim();
+                    if (bv === '0' || bv === 'no' || bv === 'off' || bv === 'false' || bv === 'disabled' || bv === 'disable') wifiHidden = true;
+                    else if (bv === '1' || bv === 'yes' || bv === 'on' || bv === 'true' || bv === 'enabled' || bv === 'enable') wifiHidden = false;
+                }
+                if (is5gPage && wifi5Hidden === null && wifiHidden !== null) wifi5Hidden = wifiHidden;
+                if (is24Page && wifi24Hidden === null && wifiHidden !== null) wifi24Hidden = wifiHidden;
                 for (var si = 0; si < selects.length; si++) {
                     var sItem = selects[si];
                     var sKey = (sItem.id + ' ' + sItem.name).toLowerCase();
@@ -1195,6 +1219,7 @@ object HuaweiJsScripts {
                 for (var ec = 0; ec < checkVals.length; ec++) {
                     if (checkVals[ec]) extractedCount++;
                 }
+                if (wifiHidden !== null || wifi24Hidden !== null || wifi5Hidden !== null) extractedCount++;
                 extractedCount += devices.length + macRules.length;
 
                 return JSON.stringify({
@@ -1221,6 +1246,8 @@ object HuaweiJsScripts {
                     wifiPageBand: is5gPage ? '5GHz' : (is24Page ? '2.4GHz' : ''),
                     wifiEnabled: wifiEnabled,
                     wifiHidden: wifiHidden,
+                    wifi24Hidden: wifi24Hidden,
+                    wifi5Hidden: wifi5Hidden,
                     wifiChannel: wifiChannel,
                     wifiSecurity: wifiSecurity,
                     docsScanned: docs.length,
@@ -1305,12 +1332,14 @@ object HuaweiJsScripts {
 
                     var desiredHide = $hideVal;
                     if (desiredHide !== null) {
-                        var hideCb = targetDoc.querySelector('#wlHide, #wlBroadcast, input[id*="Hide" i][type="checkbox"]');
-                        if (hideCb && hideCb.checked !== desiredHide) {
-                            hideCb.click();
-                            changed.push('hidden');
+                        var hideCb = targetDoc.querySelector('#wlHide, #wlHideBroadcast, #HideBroadcast, input[id*="Hide" i][type="checkbox"], input[name*="hide" i][type="checkbox"]');
+                        if (hideCb) {
+                            if (hideCb.checked !== desiredHide) {
+                                hideCb.click();
+                                changed.push('hidden');
+                            }
                         } else {
-                            var bcCb = targetDoc.querySelector('input[id*="Broadcast" i][type="checkbox"]');
+                            var bcCb = targetDoc.querySelector('#wlBroadcast, input[id*="Broadcast" i][type="checkbox"], input[id*="Advertisement" i][type="checkbox"]');
                             if (bcCb && bcCb.checked !== !desiredHide) {
                                 bcCb.click();
                                 changed.push('broadcast');
@@ -2031,6 +2060,245 @@ object HuaweiJsScripts {
                     return 'not_found';
                 } catch (e) {
                     return 'error';
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Extracts real LAN/DHCP/DNS configuration from Huawei DN8245V-56 dhcp2.asp / lanaddress.asp.
+     * Supports both visible DOM inputs and Huawei JS objects (MainDhcpRange / LanHostConfigManagement).
+     */
+    val EXTRACT_DNS_DHCP_JS: String = """
+        (function() {
+            try {
+                $SHARED_DOM_HELPERS
+                var wins = [];
+                __gatherWins(window, wins, 0);
+
+                function findInputVal(doc, selectors) {
+                    for (var i = 0; i < selectors.length; i++) {
+                        var el = doc.querySelector(selectors[i]);
+                        if (el && el.value != null) return { el: el, value: String(el.value).trim() };
+                    }
+                    return null;
+                }
+
+                var lanIp = null, subnetMask = null, dhcpEnabled = null;
+                var startIp = null, endIp = null, leaseTime = null;
+                var primaryDns = null, secondaryDns = null;
+                var dnsSupported = false, dhcpSupported = false;
+                var pageFound = false;
+                var debugInputs = [];
+
+                for (var wi = 0; wi < wins.length; wi++) {
+                    var w = wins[wi], d = w.document;
+                    var urlLow = (d.location ? d.location.href : '').toLowerCase();
+                    var bodyLow = (d.body && (d.body.innerText || d.body.textContent) || '').toLowerCase();
+                    if (bodyLow.indexOf('the requested url was not found') >= 0) continue;
+
+                    var isDhcpPage = urlLow.indexOf('dhcp') >= 0 || urlLow.indexOf('lanaddress') >= 0 || urlLow.indexOf('dns') >= 0 ||
+                        d.querySelector('#mainstartipaddr, #dhcpSrvType, #dnsMainPri, #ethIpAddress') !== null;
+                    if (!isDhcpPage) continue;
+                    pageFound = true;
+
+                    var allInps = d.querySelectorAll('input, select');
+                    for (var ii = 0; ii < allInps.length && debugInputs.length < 24; ii++) {
+                        var inp = allInps[ii];
+                        var keyMeta = ((inp.id || '') + '/' + (inp.name || '') + ':' + (inp.type || inp.tagName)).toLowerCase();
+                        if (keyMeta.indexOf('token') >= 0 || keyMeta.indexOf('pass') >= 0) continue;
+                        if (keyMeta.indexOf('dhcp') >= 0 || keyMeta.indexOf('dns') >= 0 || keyMeta.indexOf('start') >= 0 ||
+                            keyMeta.indexOf('end') >= 0 || keyMeta.indexOf('lease') >= 0 || keyMeta.indexOf('ipaddr') >= 0 ||
+                            keyMeta.indexOf('mask') >= 0) {
+                            debugInputs.push((inp.id || inp.name || inp.tagName) + '(' + (inp.type || 'sel') + ')');
+                        }
+                    }
+
+                    var ipHit = findInputVal(d, ['#ethIpAddress', '#lanIpAddress', 'input[id*="ethIpAddress" i]', 'input[id*="LanIp" i]']);
+                    if (ipHit && ipHit.value && !lanIp) lanIp = ipHit.value;
+
+                    var maskHit = findInputVal(d, ['#ethSubnetMask', '#lanSubnetMask', 'input[id*="SubnetMask" i]', 'input[id*="SubMask" i]']);
+                    if (maskHit && maskHit.value && !subnetMask) subnetMask = maskHit.value;
+
+                    var dhcpCb = d.querySelector('#dhcpSrvType, #enableMainDhcp, #DHCPEnable, #dhcpEnable, input[id*="dhcpSrvType" i][type="checkbox"], input[id*="enableMainDhcp" i][type="checkbox"], input[id*="DhcpEnable" i][type="checkbox"]');
+                    if (dhcpCb) {
+                        dhcpSupported = true;
+                        if (dhcpEnabled === null) dhcpEnabled = !!dhcpCb.checked;
+                    }
+
+                    var startHit = findInputVal(d, ['#mainstartipaddr', '#dhcpEthStart', '#StartIP', 'input[id*="mainstartip" i]', 'input[id*="StartIp" i]', 'input[id*="MinAddress" i]', 'input[name*="startip" i]']);
+                    if (startHit) {
+                        dhcpSupported = true;
+                        if (!startIp && startHit.value) startIp = startHit.value;
+                    }
+
+                    var endHit = findInputVal(d, ['#mainendipaddr', '#dhcpEthEnd', '#EndIP', 'input[id*="mainendip" i]', 'input[id*="EndIp" i]', 'input[id*="MaxAddress" i]', 'input[name*="endip" i]']);
+                    if (endHit) {
+                        dhcpSupported = true;
+                        if (!endIp && endHit.value) endIp = endHit.value;
+                    }
+
+                    var leaseHit = findInputVal(d, ['#MainLeasedTime', '#dhcpLeasedTime', 'input[id*="LeasedTime" i]', 'input[id*="LeaseTime" i]']);
+                    if (leaseHit && !leaseTime && leaseHit.value) leaseTime = leaseHit.value;
+
+                    var dns1Hit = findInputVal(d, ['#dnsMainPri', '#PrimaryDNS', '#priDns', '#MainPriDns', 'input[id*="dnsMainPri" i]', 'input[id*="PrimaryDns" i]', 'input[id*="DnsPri" i]', 'input[name*="dns1" i]']);
+                    if (dns1Hit) {
+                        dnsSupported = true;
+                        if (!primaryDns && dns1Hit.value) primaryDns = dns1Hit.value;
+                    }
+
+                    var dns2Hit = findInputVal(d, ['#dnsMainSec', '#SecondaryDNS', '#secDns', '#MainSecDns', 'input[id*="dnsMainSec" i]', 'input[id*="SecondaryDns" i]', 'input[id*="DnsSec" i]', 'input[name*="dns2" i]']);
+                    if (dns2Hit) {
+                        dnsSupported = true;
+                        if (!secondaryDns && dns2Hit.value) secondaryDns = dns2Hit.value;
+                    }
+
+                    // Check Huawei JS global objects (MainDhcpRange, SlaveDhcpInfos, LanHostConfigManagement)
+                    var candidates = [w.MainDhcpRange, w.dhcpsInfo, w.LanHostConfigManagement, w.LanHostInfos];
+                    for (var ci = 0; ci < candidates.length; ci++) {
+                        var arr = candidates[ci];
+                        var obj = Array.isArray(arr) ? arr[0] : arr;
+                        if (!obj || typeof obj !== 'object') continue;
+                        if (dhcpEnabled === null && (obj.enable != null || obj.DHCPServerEnable != null)) {
+                            var ev = obj.enable != null ? obj.enable : obj.DHCPServerEnable;
+                            dhcpEnabled = (ev === 1 || ev === '1' || ev === true);
+                            dhcpSupported = true;
+                        }
+                        if (!startIp && (obj.startip || obj.MinAddress)) { startIp = String(obj.startip || obj.MinAddress); dhcpSupported = true; }
+                        if (!endIp && (obj.endip || obj.MaxAddress)) { endIp = String(obj.endip || obj.MaxAddress); dhcpSupported = true; }
+                        if (!leaseTime && (obj.leasetime || obj.DHCPLeaseTime)) leaseTime = String(obj.leasetime || obj.DHCPLeaseTime);
+                        var dnsStr = obj.MainPriDNS || obj.X_HW_DNSList || obj.DNSServers || obj.dnsServers || '';
+                        if (dnsStr && typeof dnsStr === 'string') {
+                            var parts = dnsStr.split(',');
+                            if (!primaryDns && parts[0] && parts[0].trim()) primaryDns = parts[0].trim();
+                            if (!secondaryDns && parts[1] && parts[1].trim()) secondaryDns = parts[1].trim();
+                        }
+                        if (!secondaryDns && obj.MainSecDNS) secondaryDns = String(obj.MainSecDNS).trim();
+                        if (!lanIp && obj.IPInterfaceIPAddress) lanIp = String(obj.IPInterfaceIPAddress).trim();
+                        if (!subnetMask && obj.IPInterfaceSubnetMask) subnetMask = String(obj.IPInterfaceSubnetMask).trim();
+                    }
+                }
+
+                return JSON.stringify({
+                    pageFound: pageFound,
+                    lanIp: lanIp,
+                    subnetMask: subnetMask,
+                    dhcpEnabled: dhcpEnabled,
+                    startIp: startIp,
+                    endIp: endIp,
+                    leaseTime: leaseTime,
+                    primaryDns: primaryDns,
+                    secondaryDns: secondaryDns,
+                    dnsSupported: dnsSupported,
+                    dhcpSupported: dhcpSupported,
+                    debugInputs: debugInputs,
+                    pageUrl: window.location.href || ''
+                });
+            } catch (e) {
+                return JSON.stringify({ pageFound: false, parseError: String(e) });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Applies real DNS & DHCP settings inside the authenticated Huawei DN8245V-56 dhcp2.asp page.
+     * Quotes every input safely and never fakes success if fields or Apply controls are absent.
+     */
+    fun buildApplyDnsDhcpScript(
+        dhcpEnabled: Boolean?,
+        startIp: String?,
+        endIp: String?,
+        leaseTime: String?,
+        primaryDns: String?,
+        secondaryDns: String?
+    ): String {
+        val enVal = dhcpEnabled?.toString() ?: "null"
+        val startVal = startIp?.let { RouterSecurityHelper.quoteForJs(it) } ?: "null"
+        val endVal = endIp?.let { RouterSecurityHelper.quoteForJs(it) } ?: "null"
+        val leaseVal = leaseTime?.let { RouterSecurityHelper.quoteForJs(it) } ?: "null"
+        val dns1Val = primaryDns?.let { RouterSecurityHelper.quoteForJs(it) } ?: "null"
+        val dns2Val = secondaryDns?.let { RouterSecurityHelper.quoteForJs(it) } ?: "null"
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var wins = [];
+                    __gatherWins(window, wins, 0);
+                    var targetDoc = null, targetWin = null;
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var w = wins[wi], d = w.document;
+                        if (d.querySelector('#mainstartipaddr, #dhcpSrvType, #dnsMainPri, #PrimaryDNS, input[id*="StartIp" i], input[id*="DnsPri" i]')) {
+                            targetDoc = d;
+                            targetWin = w;
+                            break;
+                        }
+                    }
+                    if (!targetDoc || !targetWin) {
+                        return JSON.stringify({ ok: false, reason: 'dhcp_form_not_found' });
+                    }
+
+                    var changed = [];
+                    var skipped = [];
+                    function setFirst(selectors, value, tag) {
+                        if (value === null) return;
+                        for (var i = 0; i < selectors.length; i++) {
+                            var el = targetDoc.querySelector(selectors[i]);
+                            if (el && !el.disabled) {
+                                __setInputVal(el, targetWin, value);
+                                changed.push(tag);
+                                return;
+                            }
+                        }
+                        skipped.push(tag);
+                    }
+
+                    var desiredEnable = $enVal;
+                    if (desiredEnable !== null) {
+                        var cb = targetDoc.querySelector('#dhcpSrvType, #enableMainDhcp, #DHCPEnable, #dhcpEnable, input[id*="dhcpSrvType" i][type="checkbox"], input[id*="enableMainDhcp" i][type="checkbox"], input[id*="DhcpEnable" i][type="checkbox"]');
+                        if (cb && !cb.disabled) {
+                            if (cb.checked !== desiredEnable) {
+                                cb.click();
+                                changed.push('dhcpEnabled');
+                            }
+                        } else if (!cb) {
+                            skipped.push('dhcpEnabled');
+                        }
+                    }
+
+                    setFirst(['#mainstartipaddr', '#dhcpEthStart', '#StartIP', 'input[id*="mainstartip" i]', 'input[id*="StartIp" i]', 'input[id*="MinAddress" i]'], $startVal, 'startIp');
+                    setFirst(['#mainendipaddr', '#dhcpEthEnd', '#EndIP', 'input[id*="mainendip" i]', 'input[id*="EndIp" i]', 'input[id*="MaxAddress" i]'], $endVal, 'endIp');
+                    setFirst(['#MainLeasedTime', '#dhcpLeasedTime', 'input[id*="LeasedTime" i]', 'input[id*="LeaseTime" i]'], $leaseVal, 'leaseTime');
+                    setFirst(['#dnsMainPri', '#PrimaryDNS', '#priDns', '#MainPriDns', 'input[id*="dnsMainPri" i]', 'input[id*="PrimaryDns" i]', 'input[id*="DnsPri" i]', 'input[name*="dns1" i]'], $dns1Val, 'primaryDns');
+                    setFirst(['#dnsMainSec', '#SecondaryDNS', '#secDns', '#MainSecDns', 'input[id*="dnsMainSec" i]', 'input[id*="SecondaryDns" i]', 'input[id*="DnsSec" i]', 'input[name*="dns2" i]'], $dns2Val, 'secondaryDns');
+
+                    if (changed.length === 0) {
+                        return JSON.stringify({ ok: false, reason: 'no_editable_fields', skipped: skipped });
+                    }
+
+                    var applyBtn = targetDoc.querySelector(
+                        '#btnApply_ex, #btnApply, #btnApplySubmit, #Apply, ' +
+                        'input[value="Apply"], button[id*="Apply" i], ' +
+                        'input[type="button"][onclick*="Apply" i], input[type="button"][onclick*="Submit" i], ' +
+                        'button[type="submit"], input[type="submit"]'
+                    );
+                    if (applyBtn) {
+                        if (!__isBtnEnabled(applyBtn, targetWin)) {
+                            return JSON.stringify({ ok: false, reason: 'apply_button_disabled', changed: changed, skipped: skipped });
+                        }
+                        applyBtn.click();
+                        return JSON.stringify({ ok: true, method: 'click:' + (applyBtn.id || applyBtn.value || 'apply'), changed: changed, skipped: skipped });
+                    }
+                    if (typeof targetWin.ApplyConfig === 'function') {
+                        targetWin.ApplyConfig();
+                        return JSON.stringify({ ok: true, method: 'fn:ApplyConfig', changed: changed, skipped: skipped });
+                    }
+                    if (typeof targetWin.SubmitForm === 'function') {
+                        targetWin.SubmitForm();
+                        return JSON.stringify({ ok: true, method: 'fn:SubmitForm', changed: changed, skipped: skipped });
+                    }
+                    return JSON.stringify({ ok: false, reason: 'apply_button_not_found', changed: changed, skipped: skipped });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, reason: String(e) });
                 }
             })();
         """.trimIndent()

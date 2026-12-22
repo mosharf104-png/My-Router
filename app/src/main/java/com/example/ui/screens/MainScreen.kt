@@ -61,7 +61,7 @@ fun MainScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "${selectedTab.label} • v2.8",
+                                text = "${selectedTab.label} • v2.9",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.85f)
                             )
@@ -159,6 +159,7 @@ fun MainScreen(
                 )
                 MainTab.ADVANCED -> AdvancedTab(
                     routerManager = routerManager,
+                    sessionEngine = sessionEngine,
                     onOpenRouterPage = onOpenFallbackPage
                 )
             }
