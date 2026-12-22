@@ -756,7 +756,9 @@ class HuaweiSessionEngine(
         }.distinct()
         return ordered.filterNot { path ->
             val clean = path.substringBefore("?")
-            clean in knownMissingPaths && target != RouterPageTarget.REBOOT
+            clean in knownMissingPaths &&
+                target != RouterPageTarget.REBOOT &&
+                target != RouterPageTarget.MAC_FILTER
         }
     }
 
@@ -1114,12 +1116,12 @@ class HuaweiSessionEngine(
                 val snrD = obj.optString("snrDown").takeIf { it.isNotBlank() && it != "null" } ?: "-"
                 val snrU = obj.optString("snrUp").takeIf { it.isNotBlank() && it != "null" } ?: "-"
                 routerManager.logMessage("بيانات خط DSL ($path): تنزيل=$dn • رفع=$up • SNR تنزيل=$snrD • SNR رفع=$snrU")
-                if (dn == "-" && snrD == "-") {
+                if (dn == "-" || snrD == "-") {
                     val lblArr = obj.optJSONArray("dslLabels")
                     if (lblArr != null && lblArr.length() > 0) {
                         val labels = (0 until lblArr.length()).map { lblArr.optString(it) }.filter { it.isNotBlank() }
                         if (labels.isNotEmpty()) {
-                            routerManager.logMessage("عناوين جدول dslinfo.asp المرئية: ${labels.joinToString(" | ")}")
+                            routerManager.logMessage("صفوف جدول dslinfo.asp المرئية: ${labels.joinToString(" | ")}")
                         }
                     }
                 }
@@ -1176,28 +1178,44 @@ class HuaweiSessionEngine(
             allowScopedConfirmDialog = false
             try {
                 val base = activeBase()
-                val loadedPath = ensureOnMacFilterPageUnlocked(base)
-                    ?: return@withLock failWith("تعذر فتح صفحة فلترة MAC داخل الراوتر.", RouterPageTarget.MAC_FILTER)
+                val loadedPath = when (val pageRes = ensureOnMacFilterPageUnlocked(base)) {
+                    is MacPageResult.Found -> pageRes.path
+                    is MacPageResult.SessionExpired -> return@withLock handleSessionExpired()
+                    is MacPageResult.Failed -> return@withLock failWith(
+                        "تعذر فتح صفحة فلترة MAC داخل الراوتر (${pageRes.detail}).",
+                        RouterPageTarget.MAC_FILTER
+                    )
+                }
 
-                // On DN8245V-56, toggling Enable/Mode can trigger an immediate form reload that wipes typed MAC inputs.
-                // Ensure Enable=true & Blacklist mode FIRST before opening the New row and adding the MAC!
+                // On DN8245V-56, toggling Enable with 0 rules can alert "The MAC address cannot be left blank."
+                // Check current state and clear any Step-1 alert before submitting the MAC rule itself!
                 val currentState = routerManager.applyMacFilterExtraction(evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS))
                 val needEnable = currentState.enabled == false
                 val needMode = currentState.supportedModes.contains(MacFilterMode.BLACKLIST) &&
                     currentState.currentMode != MacFilterMode.BLACKLIST
+                var passEnableInAdd = needEnable
+                var passModeInAdd = needMode
                 if (needEnable || needMode) {
                     val preCfgMs = System.currentTimeMillis()
                     val modeKey = if (needMode) "blacklist" else null
                     val cfgRes = parseJson(evalJs(HuaweiJsScripts.buildSetMacFilterConfigScript(if (needEnable) true else null, modeKey)))
                     if (cfgRes.optBoolean("submitted", false)) {
-                        awaitCommandResponse(preCfgMs, timeoutMs = 4_500)
-                        reloadAndReadMacFilterUnlocked("$base$loadedPath")
+                        awaitCommandResponse(preCfgMs, timeoutMs = 4_000)
+                        val step1Alert = lastJsAlert?.trim().orEmpty()
+                        lastJsAlert = null // Never let Step 1's alert abort Step 2!
+                        val refreshed = reloadAndReadMacFilterUnlocked("$base$loadedPath")
+                        if (refreshed.enabled == true) passEnableInAdd = false
+                        if (refreshed.currentMode == MacFilterMode.BLACKLIST) passModeInAdd = false
+                        if (step1Alert.isNotBlank()) {
+                            routerManager.logMessage("تخطي تنبيه الخطوة الأولى عند التفعيل: $step1Alert")
+                        }
                     }
                 }
 
+                lastJsAlert = null
                 val preActionMs = System.currentTimeMillis()
                 val addRes = parseJson(
-                    evalJs(HuaweiJsScripts.buildAddMacFilterScript(normMac, ensureEnabled = false, ensureBlacklistMode = false))
+                    evalJs(HuaweiJsScripts.buildAddMacFilterScript(normMac, ensureEnabled = passEnableInAdd, ensureBlacklistMode = passModeInAdd))
                 )
                 if (!addRes.optBoolean("submitted", false)) {
                     val reason = addRes.optString("reason", "unknown")
@@ -1259,8 +1277,14 @@ class HuaweiSessionEngine(
             allowScopedConfirmDialog = true // User tapped Unblock; allow Huawei delete confirm dialog
             try {
                 val base = activeBase()
-                val loadedPath = ensureOnMacFilterPageUnlocked(base)
-                    ?: return@withLock failWith("تعذر فتح صفحة فلترة MAC داخل الراوتر.", RouterPageTarget.MAC_FILTER)
+                val loadedPath = when (val pageRes = ensureOnMacFilterPageUnlocked(base)) {
+                    is MacPageResult.Found -> pageRes.path
+                    is MacPageResult.SessionExpired -> return@withLock handleSessionExpired()
+                    is MacPageResult.Failed -> return@withLock failWith(
+                        "تعذر فتح صفحة فلترة MAC داخل الراوتر (${pageRes.detail}).",
+                        RouterPageTarget.MAC_FILTER
+                    )
+                }
 
                 val preActionMs = System.currentTimeMillis()
                 val delRes = parseJson(evalJs(HuaweiJsScripts.buildDeleteMacFilterScript(normMac)))
@@ -1314,8 +1338,14 @@ class HuaweiSessionEngine(
             allowScopedConfirmDialog = false
             try {
                 val base = activeBase()
-                val loadedPath = ensureOnMacFilterPageUnlocked(base)
-                    ?: return@withLock failWith("تعذر فتح صفحة فلترة MAC داخل الراوتر.", RouterPageTarget.MAC_FILTER)
+                val loadedPath = when (val pageRes = ensureOnMacFilterPageUnlocked(base)) {
+                    is MacPageResult.Found -> pageRes.path
+                    is MacPageResult.SessionExpired -> return@withLock handleSessionExpired()
+                    is MacPageResult.Failed -> return@withLock failWith(
+                        "تعذر فتح صفحة فلترة MAC داخل الراوتر (${pageRes.detail}).",
+                        RouterPageTarget.MAC_FILTER
+                    )
+                }
 
                 val preActionMs = System.currentTimeMillis()
                 val cfgRes = parseJson(evalJs(HuaweiJsScripts.buildSetMacFilterConfigScript(enabled, modeKey)))
@@ -1355,26 +1385,105 @@ class HuaweiSessionEngine(
         }
     }.also { activeJob = it }.await()
 
-    private suspend fun ensureOnMacFilterPageUnlocked(base: String): String? {
-        for (path in resolveCandidatePaths(RouterPageTarget.MAC_FILTER)) {
-            val loaded = loadUrlAndWaitReady(
-                "$base$path",
-                timeoutMs = 9_000,
-                hintSelector = "#FilterMode, #MacFilterMode, #EnableMacFilter, #Newbutton, table"
-            )
-            if (loaded == null) continue
-            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
-            if (st.optString("status") == "login") continue
-            val mf = parseJson(evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS))
-            if (mf.optBoolean("pageFound", false)) return path
+    private sealed class MacPageResult {
+        data class Found(val path: String) : MacPageResult()
+        data object SessionExpired : MacPageResult()
+        data class Failed(val detail: String) : MacPageResult()
+    }
+
+    private suspend fun ensureOnMacFilterPageUnlocked(base: String): MacPageResult {
+        // Fast path: reuse the already-loaded live MAC Filter page (avoids redundant reload failures right after Block)
+        val existingState = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS, timeoutMs = 2_500))
+        if (existingState.optString("status") != "login") {
+            val existingMf = parseJson(evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS, timeoutMs = 3_000))
+            if (existingMf.optBoolean("pageFound", false)) {
+                val curUrl = existingMf.optString("pageUrl", "")
+                val curPath = try {
+                    Uri.parse(curUrl).path?.takeIf { it.startsWith("/") }
+                } catch (_: Exception) {
+                    null
+                } ?: workingTargetPaths[RouterPageTarget.MAC_FILTER] ?: RouterPageTarget.MAC_FILTER.candidatePaths.first()
+                workingTargetPaths[RouterPageTarget.MAC_FILTER] = curPath
+                return MacPageResult.Found(curPath)
+            }
         }
-        return null
+
+        val paths = resolveCandidatePaths(RouterPageTarget.MAC_FILTER)
+        var loginHits = 0
+        val errors = mutableListOf<String>()
+
+        for (path in paths) {
+            // Try loading once, plus one retry after a brief pause in case the router was busy applying a previous rule
+            var loaded: String? = null
+            for (attempt in 1..2) {
+                loaded = loadUrlAndWaitReady(
+                    "$base$path",
+                    timeoutMs = 10_000,
+                    hintSelector = "#FilterMode, #MacFilterMode, #EnableMacFilter, #Newbutton, #DeleteButton, table"
+                )
+                if (loaded != null) break
+                if (attempt == 1) delay(600)
+            }
+            if (loaded == null) {
+                val reason = "$path:timeout(${lastMainFrameError ?: "no_response"})"
+                errors.add(reason)
+                routerManager.logMessage("فشل تحميل صفحة MAC Filter: $reason")
+                continue
+            }
+
+            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS, timeoutMs = 3_000))
+            if (st.optString("status") == "login") {
+                loginHits++
+                errors.add("$path:login_redirect")
+                routerManager.logMessage("أعاد الراوتر التوجيه لصفحة الدخول عند فتح $path")
+                continue
+            }
+
+            // Poll briefly for dynamic JS rendering on DN8245V-56
+            var mf = JSONObject()
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < deadline) {
+                mf = parseJson(evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS, timeoutMs = 3_000))
+                if (mf.optBoolean("pageFound", false)) break
+                delay(200)
+            }
+            if (mf.optBoolean("pageFound", false)) {
+                workingTargetPaths[RouterPageTarget.MAC_FILTER] = path
+                return MacPageResult.Found(path)
+            }
+            val parseErr = mf.optString("parseError").ifBlank { "not_found" }
+            val reason = "$path:$parseErr"
+            errors.add(reason)
+            routerManager.logMessage("لم تتطابق صفحة MAC Filter: $reason url=${st.optString("url")}")
+        }
+
+        return if (paths.isNotEmpty() && loginHits == paths.size) {
+            MacPageResult.SessionExpired
+        } else {
+            MacPageResult.Failed(errors.joinToString(" | ").ifBlank { "no_paths" })
+        }
     }
 
     private suspend fun reloadAndReadMacFilterUnlocked(fullUrl: String): MacFilterState {
-        loadUrlAndWaitReady(fullUrl, timeoutMs = 9_000, hintSelector = "#FilterMode, #MacFilterMode, #EnableMacFilter, #Newbutton, table")
-        val raw = evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS)
+        loadUrlAndWaitReady(
+            fullUrl,
+            timeoutMs = 10_000,
+            hintSelector = "#FilterMode, #MacFilterMode, #EnableMacFilter, #Newbutton, #DeleteButton, table"
+        )
+        var raw = evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS, timeoutMs = 4_000)
+        if (!parseJson(raw).optBoolean("pageFound", false)) {
+            delay(350)
+            raw = evalJs(HuaweiJsScripts.EXTRACT_MAC_FILTER_JS, timeoutMs = 4_000)
+        }
         return routerManager.applyMacFilterExtraction(raw)
+    }
+
+    private fun handleSessionExpired(): RouterCommandResult.SessionExpired {
+        val msg = "انتهت جلسة الراوتر بسبب الخمول — سجل الدخول مجددًا."
+        routerManager.logMessage(msg)
+        routerManager.setActionStatus(isBusy = false, message = msg, isError = true)
+        routerManager.logout(clearSavedCredentials = false)
+        return RouterCommandResult.SessionExpired(msg)
     }
 
     private fun failWith(msg: String, fallback: RouterPageTarget? = null): RouterCommandResult.Failed {
@@ -1386,6 +1495,7 @@ class HuaweiSessionEngine(
     private fun translateMacError(reason: String): String = when (reason) {
         "apply_button_disabled" -> "زر التطبيق (Apply) معطّل في صفحة الراوتر — ربما القاعدة مكررة أو ناقصة."
         "delete_button_disabled" -> "زر الحذف (Delete) معطّل في صفحة الراوتر."
+        "delete_control_not_found" -> "وُجد صف الجهاز في قائمة الحظر لكن لم يتطابق زر الحذف."
         "mac_row_input_not_found" -> "تعذر العثور على حقل إدخال عنوان MAC في صف الإضافة."
         "rule_row_not_found" -> "لم يُعثر على صف قاعدة MAC المطلوب حذفها في الراوتر."
         "mode_not_supported_by_firmware" -> "إصدار سوفت وير الراوتر لا يدعم الوضع المطلوب."
@@ -1471,27 +1581,65 @@ class HuaweiSessionEngine(
             allowScopedConfirmDialog = true
             try {
                 var submitted = false
-                for (path in resolveCandidatePaths(RouterPageTarget.REBOOT)) {
-                    val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 10_000, hintSelector = "#btnReboot, #RebootButton, input[value*='Reboot' i]")
-                    if (loaded == null) continue
+                var loginHits = 0
+                val paths = resolveCandidatePaths(RouterPageTarget.REBOOT)
+                for (path in paths) {
+                    var loaded: String? = null
+                    for (attempt in 1..2) {
+                        loaded = loadUrlAndWaitReady(
+                            "$base$path",
+                            timeoutMs = 10_000,
+                            hintSelector = "#btnReboot, #RebootButton, #btnRestart, input[value*='Reboot' i], input[value*='Restart' i], form[action*='ResetBoard' i]"
+                        )
+                        if (loaded != null) break
+                        if (attempt == 1) delay(600)
+                    }
+                    if (loaded == null) {
+                        routerManager.logMessage("فشل تحميل صفحة إعادة التشغيل $path (${lastMainFrameError ?: "timeout"})")
+                        continue
+                    }
                     val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
-                    if (st.optString("status") == "login") continue
+                    if (st.optString("status") == "login") {
+                        loginHits++
+                        routerManager.logMessage("أعاد الراوتر التوجيه لتسجيل الدخول عند فتح $path")
+                        continue
+                    }
 
                     val preActionMs = System.currentTimeMillis()
                     val resObj = parseJson(evalJs(HuaweiJsScripts.TRIGGER_REBOOT_JS))
-                    if (!resObj.optBoolean("pageFound", false)) continue
+                    if (!resObj.optBoolean("pageFound", false)) {
+                        routerManager.logMessage("لم تتطابق صفحة $path كصفحة إعادة تشغيل (url=${st.optString("url")})")
+                        continue
+                    }
                     if (!resObj.optBoolean("submitted", false)) {
-                        val dbg = resObj.optJSONArray("debugButtons")?.let { arr ->
+                        val dbgBtns = resObj.optJSONArray("debugButtons")?.let { arr ->
                             (0 until arr.length()).joinToString(" | ") { arr.optString(it) }
                         }.orEmpty()
-                        if (dbg.isNotBlank()) {
-                            routerManager.logMessage("أزرار صفحة reset.asp المرئية: $dbg")
-                        }
+                        val dbgForms = resObj.optJSONArray("debugForms")?.let { arr ->
+                            (0 until arr.length()).joinToString(" | ") { arr.optString(it) }
+                        }.orEmpty()
+                        val dbgFns = resObj.optJSONArray("debugFns")?.let { arr ->
+                            (0 until arr.length()).joinToString(" | ") { arr.optString(it) }
+                        }.orEmpty()
+                        val dbgHtml = resObj.optString("debugHtml", "")
+                        if (dbgBtns.isNotBlank()) routerManager.logMessage("أزرار صفحة reset.asp المرئية: $dbgBtns")
+                        if (dbgForms.isNotBlank()) routerManager.logMessage("نماذج صفحة reset.asp: $dbgForms")
+                        if (dbgFns.isNotBlank()) routerManager.logMessage("دوال صفحة reset.asp: $dbgFns")
+                        if (dbgHtml.isNotBlank()) routerManager.logMessage("محتوى صفحة reset.asp: $dbgHtml")
                         val err = "تعذر تنفيذ إعادة التشغيل (${resObj.optString("reason")})" +
-                            (if (dbg.isNotBlank()) " — الأزرار: $dbg" else "")
+                            (if (dbgBtns.isNotBlank()) " — الأزرار: $dbgBtns" else "")
                         routerManager.setRebootProgress(RebootStage.FAILED, err)
                         return@withLock failWith(err, RouterPageTarget.REBOOT)
                     }
+                    routerManager.logMessage("أُرسل أمر إعادة التشغيل via ${resObj.optString("method")}")
+
+                    // Some Huawei builds display a custom in-page HTML confirm modal instead of window.confirm()
+                    delay(450)
+                    val modalRes = parseJson(evalJs(HuaweiJsScripts.CONFIRM_REBOOT_MODAL_JS, timeoutMs = 2_500))
+                    if (modalRes.optBoolean("confirmed", false)) {
+                        routerManager.logMessage("تم تأكيد نافذة إعادة التشغيل داخل الصفحة (${modalRes.optString("label")})")
+                    }
+
                     val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
                     if (captured != null && captured.status >= 400) {
                         val err = "رفض الراوتر أمر إعادة التشغيل (HTTP ${captured.status})"
@@ -1504,6 +1652,10 @@ class HuaweiSessionEngine(
 
                 allowScopedConfirmDialog = false
                 if (!submitted) {
+                    if (paths.isNotEmpty() && loginHits == paths.size) {
+                        routerManager.setRebootProgress(RebootStage.FAILED, "انتهت جلسة الراوتر بسبب الخمول — سجل الدخول مجددًا.")
+                        return@withLock handleSessionExpired()
+                    }
                     val err = "لم يُعثر على صفحة إعادة التشغيل الرسمية (reset.asp) أو زر Reboot."
                     routerManager.setRebootProgress(RebootStage.FAILED, err)
                     return@withLock failWith(err, RouterPageTarget.REBOOT)

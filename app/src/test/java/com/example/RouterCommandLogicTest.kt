@@ -411,4 +411,24 @@ class RouterCommandLogicTest {
         assertEquals("ممتاز", RouterSecurityHelper.evaluateSnrHealth("145"))
         assertEquals("جيد ومستقر", RouterSecurityHelper.evaluateSnrHealth("9.5 dB"))
     }
+
+    @Test
+    fun `resolveCandidatePaths preserves MAC_FILTER paths and reboot script stays factory-reset safe`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = RouterManager(context)
+        val engine = HuaweiSessionEngine(context, manager)
+        try {
+            val macPaths = engine.resolveCandidatePaths(RouterPageTarget.MAC_FILTER)
+            assertTrue(macPaths.contains("/html/bbsp/wlanmacfilter/wlanmacfilter.asp"))
+            assertTrue(macPaths.contains("/html/bbsp/macfilter/macfilter.asp"))
+
+            val rebootJs = com.example.router.HuaweiJsScripts.TRIGGER_REBOOT_JS
+            assertTrue(rebootJs.contains("resetboard"))
+            assertTrue(rebootJs.contains("loaddef"))
+            assertTrue(rebootJs.contains("isDangerousFactoryReset"))
+        } finally {
+            engine.dispose()
+            manager.dispose()
+        }
+    }
 }

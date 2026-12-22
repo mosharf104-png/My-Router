@@ -870,8 +870,9 @@ object HuaweiJsScripts {
                     var tr = tables[ti];
                     if (tr.length < 2) continue;
                     var tLbl = (tr[0] || '').toLowerCase();
-                    if (urlLow.indexOf('dsl') >= 0 && tr[0] && tr[0].length <= 45 && dslLabels.length < 18) {
-                        dslLabels.push(tr[0].substring(0, 40));
+                    if (urlLow.indexOf('dsl') >= 0 && tr[0] && tr[0].length <= 45 && dslLabels.length < 20) {
+                        var preview = tr.slice(0, 3).join(' / ').substring(0, 64);
+                        dslLabels.push(preview);
                     }
                     if (tr.length >= 3) {
                         var v1 = (tr[1] || '').trim();
@@ -885,10 +886,10 @@ object HuaweiJsScripts {
                         } else if (tLbl.indexOf('attainable') >= 0 || tLbl.indexOf('max rate') >= 0 || tLbl.indexOf('max data rate') >= 0 || tLbl.indexOf('max line rate') >= 0) {
                             if (num1 && !maxDown) maxDown = num1 + ' kbps';
                             if (num2 && !maxUp) maxUp = num2 + ' kbps';
-                        } else if (tLbl.indexOf('noise margin') >= 0 || tLbl.indexOf('snr') >= 0) {
+                        } else if (tLbl.indexOf('noise margin') >= 0 || tLbl.indexOf('snr') >= 0 || tLbl.indexOf('margin') >= 0 || tLbl.indexOf('s/n') >= 0 || tLbl.indexOf('noise') >= 0 || tLbl.indexOf('تشويش') >= 0 || tLbl.indexOf('ضوضاء') >= 0) {
                             if (num1 && !snrDown) snrDown = normDbJs(v1, false);
                             if (num2 && !snrUp) snrUp = normDbJs(v2, false);
-                        } else if (tLbl.indexOf('attenuation') >= 0) {
+                        } else if (tLbl.indexOf('attenuation') >= 0 || tLbl.indexOf('توهين') >= 0) {
                             if (num1 && !attDown) attDown = normDbJs(v1, false);
                             if (num2 && !attUp) attUp = normDbJs(v2, false);
                         }
@@ -900,8 +901,8 @@ object HuaweiJsScripts {
                 if (!upRate) upRate = findPairValue(['upstream actual rate', 'upstream current rate', 'upstream line rate', 'actual data rate(up)', 'line rate (up)', 'upstream rate', 'up rate']);
                 if (!maxDown) maxDown = findPairValue(['downstream attainable', 'downstream max', 'max attainable', 'attainable rate(kbps)']);
                 if (!maxUp) maxUp = findPairValue(['upstream attainable', 'upstream max']);
-                if (!snrDown) snrDown = normDbJs(findPairValue(['downstream snr', 'downstream noise margin', 'snr margin(db)', 'snr margin', 'noise margin']), false);
-                if (!snrUp) snrUp = normDbJs(findPairValue(['upstream snr', 'upstream noise margin']), false);
+                if (!snrDown) snrDown = normDbJs(findPairValue(['downstream snr', 'downstream noise margin', 'snr margin(db)', 'snr margin', 'noise margin', 'snrm', 's/n', 'margin', 'signal/noise']), false);
+                if (!snrUp) snrUp = normDbJs(findPairValue(['upstream snr', 'upstream noise margin', 'upstream margin']), false);
                 if (!attDown) attDown = normDbJs(findPairValue(['downstream attenuation', 'line attenuation(db)', 'line attenuation', 'attenuation']), false);
                 if (!attUp) attUp = normDbJs(findPairValue(['upstream attenuation']), false);
                 // Fallback: scan tables for a real non-LAN WAN IPv4 if still missing on waninfo_tedata.asp
@@ -1356,7 +1357,7 @@ object HuaweiJsScripts {
                     var bodyLow = (d.body ? (d.body.innerText || '') : '').toLowerCase();
                     var hasMacMarkers = (
                         url.indexOf('macfilter') >= 0 ||
-                        d.querySelector('#FilterMode, #MacFilterMode, #FltMode, #EnableMacFilter, #MacFilterEnable, #SourceMACAddress, #MacFilterTable, #macfilter_table, #wlanmacfilter, #Newbutton') !== null ||
+                        d.querySelector('#FilterMode, #MacFilterMode, #FltMode, #EnableMacFilter, #MacFilterEnable, #SourceMACAddress, #MacFilterTable, #macfilter_table, #wlanmacfilter, #Newbutton, #DeleteButton, #TableConfigInfo, form[action*="macfilter" i]') !== null ||
                         bodyLow.indexOf('mac filter') >= 0 ||
                         bodyLow.indexOf('filter mode') >= 0 ||
                         bodyLow.indexOf('mac address filter') >= 0
@@ -1648,17 +1649,23 @@ object HuaweiJsScripts {
                     var targetMac = __normMac($safeMac);
                     var wins = [];
                     __gatherWins(window, wins, 0);
+                    var totalMacRows = 0;
+                    var matchedAnyRow = false;
                     for (var wi = 0; wi < wins.length; wi++) {
                         var w = wins[wi], d = w.document;
                         var rows = d.querySelectorAll('tr');
                         for (var r = 0; r < rows.length; r++) {
                             var row = rows[r];
-                            if (row.querySelector('input[type="text"], input[id*="SourceMAC" i]')) continue;
+                            // Skip ONLY editable config input rows (allow rows with readonly/disabled display inputs)
+                            var editableMacInput = row.querySelector('input[type="text"]:not([readonly]):not([disabled]), input[id*="SourceMAC" i]:not([readonly]):not([disabled])');
+                            if (editableMacInput) continue;
                             var normRowText = (row.innerText || row.textContent || '').toUpperCase().replace(/-/g, ':');
+                            if (/([0-9A-F]{2}:){5}[0-9A-F]{2}/.test(normRowText)) totalMacRows++;
                             if (normRowText.indexOf(targetMac) < 0) continue;
+                            matchedAnyRow = true;
 
-                            // Option 1: row has an inline delete/remove button
-                            var inlineDel = row.querySelector('input[value*="Delete" i], input[value*="Remove" i], button[id*="Del" i], a[onclick*="Del" i], img[onclick*="Del" i], span[onclick*="Del" i]');
+                            // Option 1: row has an inline delete/remove control
+                            var inlineDel = row.querySelector('input[value*="Delete" i], input[value*="Remove" i], input[value*="حذف"], button[id*="Del" i], a[onclick*="Del" i], img[onclick*="Del" i], span[onclick*="Del" i], a[onclick*="Remove" i]');
                             if (inlineDel && __isBtnEnabled(inlineDel, w)) {
                                 inlineDel.click();
                                 return JSON.stringify({ ok: true, submitted: true, matchedRow: true, method: 'inline_delete' });
@@ -1666,23 +1673,39 @@ object HuaweiJsScripts {
 
                             // Option 2: Huawei classic row checkbox (rml) + page DeleteButton
                             var rowCb = row.querySelector('input[type="checkbox"]');
-                            var delBtn = d.querySelector('#DeleteButton, input[value="Delete"], button[id*="Delete" i], input[type="button"][onclick*="Delete" i]');
-                            if (rowCb && !rowCb.disabled && delBtn) {
+                            var delBtn = d.querySelector('#DeleteButton, input[value*="Delete" i], input[value*="Remove" i], input[value*="حذف"], button[id*="Delete" i], input[id*="Del" i], input[type="button"][onclick*="Delete" i]');
+                            if (rowCb && !rowCb.disabled) {
                                 // Uncheck all other rule checkboxes first so we ONLY delete the intended MAC!
                                 var allCbs = d.querySelectorAll('input[type="checkbox"][name="rml"], input[id^="rml"]');
                                 for (var ci = 0; ci < allCbs.length; ci++) {
                                     if (allCbs[ci] !== rowCb && allCbs[ci].checked) allCbs[ci].checked = false;
                                 }
                                 if (!rowCb.checked) rowCb.click();
-                                if (!__isBtnEnabled(delBtn, w)) {
-                                    return JSON.stringify({ ok: false, submitted: false, matchedRow: true, reason: 'delete_button_disabled' });
+                                if (delBtn) {
+                                    if (!__isBtnEnabled(delBtn, w)) {
+                                        return JSON.stringify({ ok: false, submitted: false, matchedRow: true, reason: 'delete_button_disabled' });
+                                    }
+                                    delBtn.click();
+                                    return JSON.stringify({ ok: true, submitted: true, matchedRow: true, method: 'checkbox_delete_button' });
                                 }
-                                delBtn.click();
-                                return JSON.stringify({ ok: true, submitted: true, matchedRow: true, method: 'checkbox_delete_button' });
+                                if (typeof w.OnDeleteButtonClick === 'function') {
+                                    w.OnDeleteButtonClick();
+                                    return JSON.stringify({ ok: true, submitted: true, matchedRow: true, method: 'fn:OnDeleteButtonClick' });
+                                }
+                                if (typeof w.DeleteLineRow === 'function') {
+                                    w.DeleteLineRow();
+                                    return JSON.stringify({ ok: true, submitted: true, matchedRow: true, method: 'fn:DeleteLineRow' });
+                                }
                             }
                         }
                     }
-                    return JSON.stringify({ ok: false, submitted: false, matchedRow: false, reason: 'rule_row_not_found' });
+                    return JSON.stringify({
+                        ok: false,
+                        submitted: false,
+                        matchedRow: matchedAnyRow,
+                        reason: matchedAnyRow ? 'delete_control_not_found' : 'rule_row_not_found',
+                        debugRows: totalMacRows
+                    });
                 } catch (e) {
                     return JSON.stringify({ ok: false, submitted: false, matchedRow: false, reason: String(e) });
                 }
@@ -1784,64 +1807,176 @@ object HuaweiJsScripts {
                 $SHARED_DOM_HELPERS
                 var wins = [];
                 __gatherWins(window, wins, 0);
-                function isDangerousFactoryReset(el) {
-                    var txt = ((el.id || '') + ' ' + (el.name || '') + ' ' + (el.value || '') + ' ' + (el.innerText || '')).toLowerCase();
-                    return txt.indexOf('factory') >= 0 || txt.indexOf('default') >= 0 || txt.indexOf('restore') >= 0 || txt.indexOf('ضبط المصنع') >= 0;
+                function isDangerousFactoryReset(text) {
+                    var txt = String(text || '').toLowerCase();
+                    return txt.indexOf('factory') >= 0 ||
+                        txt.indexOf('default') >= 0 ||
+                        txt.indexOf('restore') >= 0 ||
+                        txt.indexOf('loaddef') >= 0 ||
+                        txt.indexOf('resetfactory') >= 0 ||
+                        txt.indexOf('ضبط المصنع') >= 0 ||
+                        txt.indexOf('افتراضي') >= 0;
+                }
+                function elementMeta(el) {
+                    return (
+                        (el.id || '') + ' ' +
+                        (el.name || '') + ' ' +
+                        (el.value || '') + ' ' +
+                        (el.innerText || el.textContent || '') + ' ' +
+                        (el.getAttribute && el.getAttribute('onclick') || '') + ' ' +
+                        (el.getAttribute && el.getAttribute('title') || '') + ' ' +
+                        (el.getAttribute && el.getAttribute('aria-label') || '') + ' ' +
+                        (el.getAttribute && el.getAttribute('bindtext') || '')
+                    ).trim();
                 }
                 for (var wi = 0; wi < wins.length; wi++) {
                     var w = wins[wi], d = w.document;
                     var url = (d.location ? d.location.href : '').toLowerCase();
-                    var isResetPage = url.indexOf('/reset/reset.asp') >= 0 || url.indexOf('reboot.asp') >= 0 || d.querySelector('#btnReboot, #RebootButton, #btnRestart') !== null;
+                    var isResetPage = url.indexOf('/reset/reset.asp') >= 0 ||
+                        url.indexOf('reboot.asp') >= 0 ||
+                        d.querySelector('#btnReboot, #RebootButton, #btnRestart, form[action*="ResetBoard" i]') !== null;
                     if (!isResetPage) continue;
 
                     var btn = d.querySelector(
-                        '#btnReboot, #RebootButton, #reboot, #btnRestart, #RestartButton, #btnReset, ' +
+                        '#btnReboot, #RebootButton, #reboot, #Reboot, #btnRestart, #RestartButton, #Restart, #btnReset, ' +
                         'input[value*="Reboot" i], input[value*="Restart" i], ' +
                         'button[id*="reboot" i], button[id*="restart" i], ' +
+                        'input[id*="reboot" i], input[id*="restart" i], ' +
                         'input[onclick*="Reboot" i], button[onclick*="Reboot" i], ' +
-                        'input[onclick*="Restart" i], button[onclick*="Restart" i]'
+                        'input[onclick*="Restart" i], button[onclick*="Restart" i], ' +
+                        'input[onclick*="ResetBoard" i], button[onclick*="ResetBoard" i]'
                     );
-                    if (btn && isDangerousFactoryReset(btn)) btn = null;
+                    if (btn && isDangerousFactoryReset(elementMeta(btn))) btn = null;
 
+                    var seenLabels = [];
+                    var seenForms = [];
+                    var seenFns = [];
                     if (!btn) {
-                        var allBtns = d.querySelectorAll('button, input[type="button"], input[type="submit"], a[onclick], div[onclick], span[onclick]');
-                        var seenLabels = [];
+                        var allBtns = d.querySelectorAll('button, input[type="button"], input[type="submit"], a[onclick], div[onclick], span[onclick], input[onclick]');
                         for (var bi = 0; bi < allBtns.length; bi++) {
                             var el = allBtns[bi];
-                            var lbl = ((el.value || el.innerText || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('onclick') || '')).trim();
-                            if (lbl && seenLabels.length < 10) seenLabels.push(lbl.replace(/\s+/g, ' ').substring(0, 60));
-                            if (isDangerousFactoryReset(el)) continue;
+                            var lbl = elementMeta(el);
+                            if (lbl && seenLabels.length < 10) seenLabels.push(lbl.replace(/\s+/g, ' ').substring(0, 70));
+                            if (isDangerousFactoryReset(lbl)) continue;
                             var lowLbl = lbl.toLowerCase();
-                            if (lowLbl.indexOf('reboot') >= 0 || lowLbl.indexOf('restart') >= 0 || lowLbl.indexOf('إعادة التشغيل') >= 0 || lowLbl.indexOf('اعادة التشغيل') >= 0) {
+                            if (lowLbl.indexOf('reboot') >= 0 ||
+                                lowLbl.indexOf('restart') >= 0 ||
+                                lowLbl.indexOf('resetboard') >= 0 ||
+                                lowLbl.indexOf('إعادة التشغيل') >= 0 ||
+                                lowLbl.indexOf('اعادة التشغيل') >= 0 ||
+                                lowLbl.indexOf('إعادة تشغيل') >= 0) {
                                 btn = el;
                                 break;
                             }
                         }
-                        if (!btn) {
-                            if (typeof w.Reboot === 'function') {
-                                w.Reboot();
-                                return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:Reboot' });
-                            }
-                            if (typeof w.Restart === 'function') {
-                                w.Restart();
-                                return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:Restart' });
-                            }
-                            if (typeof w.SubmitForm === 'function' && d.querySelector('#ResetForm, form[action*="reboot" i]')) {
-                                w.SubmitForm();
-                                return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:SubmitForm' });
-                            }
-                            return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_not_found', debugButtons: seenLabels });
+                    }
+
+                    if (btn) {
+                        if (!__isBtnEnabled(btn, w)) {
+                            return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_disabled' });
+                        }
+                        btn.click();
+                        return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'click:' + (btn.id || btn.value || btn.tagName) });
+                    }
+
+                    // Try known safe Huawei DN8245V-56 Reboot JS handlers (never factory/restore/default)
+                    var fnNames = ['Reboot', 'Restart', 'SubmitReboot', 'RebootDevice', 'RestartDevice', 'ResetBoard', 'btnRebootClick', 'clickReboot', 'DoReboot', 'OnReboot'];
+                    for (var fi = 0; fi < fnNames.length; fi++) {
+                        var fnName = fnNames[fi];
+                        if (typeof w[fnName] === 'function') {
+                            w[fnName]();
+                            return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:' + fnName });
                         }
                     }
-                    if (!__isBtnEnabled(btn, w)) {
-                        return JSON.stringify({ ok: false, submitted: false, pageFound: true, reason: 'reboot_button_disabled' });
+
+                    // Safe ResetBoard form submit fallback (strictly excludes factory/default/restore)
+                    var forms = d.querySelectorAll('form');
+                    for (var fm = 0; fm < forms.length; fm++) {
+                        var act = forms[fm].getAttribute('action') || '';
+                        if (seenForms.length < 5) seenForms.push((forms[fm].id || 'form') + ':' + act.substring(0, 80));
+                        if (act && act.toLowerCase().indexOf('resetboard') >= 0 && !isDangerousFactoryReset(act)) {
+                            forms[fm].submit();
+                            return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'form:ResetBoard' });
+                        }
                     }
-                    btn.click();
-                    return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'click:' + (btn.id || btn.value || btn.tagName) });
+                    if (typeof w.SubmitForm === 'function' && d.querySelector('#ResetForm, form[action*="reboot" i], form[action*="ResetBoard" i]')) {
+                        w.SubmitForm();
+                        return JSON.stringify({ ok: true, submitted: true, pageFound: true, method: 'fn:SubmitForm' });
+                    }
+
+                    // Collect safe diagnostic window function names containing reboot/restart/reset
+                    try {
+                        var keys = Object.getOwnPropertyNames(w);
+                        for (var ki = 0; ki < keys.length && seenFns.length < 10; ki++) {
+                            var k = keys[ki];
+                            var kl = k.toLowerCase();
+                            if ((kl.indexOf('reboot') >= 0 || kl.indexOf('restart') >= 0 || kl.indexOf('reset') >= 0) &&
+                                !isDangerousFactoryReset(kl) && typeof w[k] === 'function') {
+                                seenFns.push(k);
+                            }
+                        }
+                    } catch (_) {}
+
+                    var rawSnippet = '';
+                    try {
+                        var bodyHtml = (d.body && d.body.innerHTML) ? d.body.innerHTML : '';
+                        rawSnippet = __redactText(bodyHtml.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<style[\s\S]*?<\/style>/gi, '').replace(/\s+/g, ' ').trim()).substring(0, 260);
+                    } catch (_) {}
+
+                    return JSON.stringify({
+                        ok: false,
+                        submitted: false,
+                        pageFound: true,
+                        reason: 'reboot_button_not_found',
+                        debugButtons: seenLabels,
+                        debugForms: seenForms,
+                        debugFns: seenFns,
+                        debugHtml: rawSnippet,
+                        pageUrl: d.location ? d.location.href : ''
+                    });
                 }
                 return JSON.stringify({ ok: false, submitted: false, pageFound: false, reason: 'not_on_reset_page' });
             } catch (e) {
                 return JSON.stringify({ ok: false, submitted: false, pageFound: false, reason: String(e) });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Clicks OK/Yes/Confirm ONLY on a visible custom in-page Huawei Reboot confirmation modal
+     * (never touches any modal mentioning factory/default/restore).
+     */
+    val CONFIRM_REBOOT_MODAL_JS: String = """
+        (function() {
+            try {
+                $SHARED_DOM_HELPERS
+                var wins = [];
+                __gatherWins(window, wins, 0);
+                for (var wi = 0; wi < wins.length; wi++) {
+                    var w = wins[wi], d = w.document;
+                    var dialogs = d.querySelectorAll('.confirm, .Confirm, .dialog, .Dialog, .modal, .Modal, .popup, .Popup, [role="dialog"], #divConfirm, #confirmBox');
+                    for (var di = 0; di < dialogs.length; di++) {
+                        var dlg = dialogs[di];
+                        if (!__isVisible(dlg, w)) continue;
+                        var txt = (dlg.innerText || dlg.textContent || '').toLowerCase();
+                        if (txt.indexOf('factory') >= 0 || txt.indexOf('default') >= 0 || txt.indexOf('restore') >= 0 || txt.indexOf('ضبط المصنع') >= 0) continue;
+                        if (txt.indexOf('reboot') < 0 && txt.indexOf('restart') < 0 && txt.indexOf('إعادة') < 0 && txt.indexOf('اعادة') < 0) continue;
+                        var btns = dlg.querySelectorAll('button, input[type="button"], input[type="submit"], a');
+                        for (var bi = 0; bi < btns.length; bi++) {
+                            var b = btns[bi];
+                            var lbl = ((b.value || b.innerText || b.id || '')).toLowerCase().trim();
+                            if (lbl === 'ok' || lbl === 'yes' || lbl === 'confirm' || lbl === 'تأكيد' || lbl === 'نعم' || lbl === 'موافق' || lbl.indexOf('confirm') >= 0 || lbl.indexOf('ok') >= 0) {
+                                if (__isBtnEnabled(b, w)) {
+                                    b.click();
+                                    return JSON.stringify({ confirmed: true, label: lbl });
+                                }
+                            }
+                        }
+                    }
+                }
+                return JSON.stringify({ confirmed: false });
+            } catch (e) {
+                return JSON.stringify({ confirmed: false, error: String(e) });
             }
         })();
     """.trimIndent()
