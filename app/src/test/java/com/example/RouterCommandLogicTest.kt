@@ -262,6 +262,7 @@ class RouterCommandLogicTest {
             val rebootPaths = engine.resolveCandidatePaths(RouterPageTarget.REBOOT)
             assertEquals(
                 listOf(
+                    "/html/ssmp/devicemanagement/devicemanagement.asp",
                     "/html/ssmp/reset/reset_tedata.asp",
                     "/html/ssmp/reset/reset.asp",
                     "/html/ssmp/reboot/reboot.asp",
@@ -435,9 +436,15 @@ class RouterCommandLogicTest {
             assertTrue(macPaths.contains("/html/bbsp/macfilter/macfilter.asp"))
 
             val rebootJs = com.example.router.HuaweiJsScripts.TRIGGER_REBOOT_JS
+            assertTrue(rebootJs.contains("devicemanagement"))
+            assertTrue(rebootJs.contains("ResetONT"))
             assertTrue(rebootJs.contains("resetboard"))
             assertTrue(rebootJs.contains("loaddef"))
             assertTrue(rebootJs.contains("isDangerousFactoryReset"))
+
+            val extractJs = com.example.router.HuaweiJsScripts.EXTRACT_LIVE_DATA_JS
+            assertTrue(extractJs.contains("function findPairValue(keys, excludes)"))
+            assertTrue(extractJs.contains("['upstream', 'uplink']"))
         } finally {
             engine.dispose()
             manager.dispose()

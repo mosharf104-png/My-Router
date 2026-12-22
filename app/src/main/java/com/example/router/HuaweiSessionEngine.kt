@@ -731,7 +731,8 @@ class HuaweiSessionEngine(
                 val low = path.lowercase()
                 when (target) {
                     RouterPageTarget.REBOOT ->
-                        (low.endsWith("/reset/reset.asp") ||
+                        (low.contains("devicemanagement") ||
+                            low.endsWith("/reset/reset.asp") ||
                             low.endsWith("/reboot.asp") ||
                             low.contains("reset_tedata") ||
                             low.contains("reboot_tedata") ||
@@ -1598,7 +1599,7 @@ class HuaweiSessionEngine(
                         loaded = loadUrlAndWaitReady(
                             "$base$path",
                             timeoutMs = 10_000,
-                            hintSelector = "#btnReboot, #RebootButton, #btnRestart, input[value*='Reboot' i], input[value*='Restart' i], form[action*='ResetBoard' i]"
+                            hintSelector = "#btnReboot, #RebootButton, #btnRebootDevice, #btnRestart, #ResetONT, input[value*='Reboot' i], input[value*='Restart' i], form[action*='ResetBoard' i]"
                         )
                         if (loaded != null) break
                         if (attempt == 1) delay(600)
@@ -1611,7 +1612,7 @@ class HuaweiSessionEngine(
                     if (st.optString("status") == "login") {
                         loginHits++
                         routerManager.logMessage("أعاد الراوتر التوجيه لتسجيل الدخول عند فتح $path")
-                        continue
+                        break
                     }
 
                     val preActionMs = System.currentTimeMillis()
@@ -1631,10 +1632,10 @@ class HuaweiSessionEngine(
                             (0 until arr.length()).joinToString(" | ") { arr.optString(it) }
                         }.orEmpty()
                         val dbgHtml = resObj.optString("debugHtml", "")
-                        if (dbgBtns.isNotBlank()) routerManager.logMessage("أزرار صفحة reset.asp المرئية: $dbgBtns")
-                        if (dbgForms.isNotBlank()) routerManager.logMessage("نماذج صفحة reset.asp: $dbgForms")
-                        if (dbgFns.isNotBlank()) routerManager.logMessage("دوال صفحة reset.asp: $dbgFns")
-                        if (dbgHtml.isNotBlank()) routerManager.logMessage("محتوى صفحة reset.asp: $dbgHtml")
+                        if (dbgBtns.isNotBlank()) routerManager.logMessage("أزرار صفحة $path المرئية: $dbgBtns")
+                        if (dbgForms.isNotBlank()) routerManager.logMessage("نماذج صفحة $path: $dbgForms")
+                        if (dbgFns.isNotBlank()) routerManager.logMessage("دوال صفحة $path: $dbgFns")
+                        if (dbgHtml.isNotBlank()) routerManager.logMessage("محتوى صفحة $path: $dbgHtml")
                         val err = "تعذر تنفيذ إعادة التشغيل (${resObj.optString("reason")})" +
                             (if (dbgBtns.isNotBlank()) " — الأزرار: $dbgBtns" else "")
                         routerManager.setRebootProgress(RebootStage.FAILED, err)
@@ -1661,7 +1662,7 @@ class HuaweiSessionEngine(
 
                 allowScopedConfirmDialog = false
                 if (!submitted) {
-                    if (paths.isNotEmpty() && loginHits == paths.size) {
+                    if (loginHits > 0) {
                         routerManager.setRebootProgress(RebootStage.FAILED, "انتهت جلسة الراوتر بسبب الخمول — سجل الدخول مجددًا.")
                         return@withLock handleSessionExpired()
                     }

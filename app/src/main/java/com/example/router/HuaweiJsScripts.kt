@@ -800,11 +800,19 @@ object HuaweiJsScripts {
                     }
                 }
 
-                function findPairValue(keys) {
-                    for (var i = 0; i < pairs.length; i++) {
-                        var label = (pairs[i][0] || '').toLowerCase();
-                        for (var j = 0; j < keys.length; j++) {
-                            if (label.indexOf(keys[j].toLowerCase()) >= 0) {
+                function findPairValue(keys, excludes) {
+                    for (var j = 0; j < keys.length; j++) {
+                        var key = keys[j].toLowerCase();
+                        for (var i = 0; i < pairs.length; i++) {
+                            var label = (pairs[i][0] || '').toLowerCase();
+                            if (excludes) {
+                                var skip = false;
+                                for (var e = 0; e < excludes.length; e++) {
+                                    if (label.indexOf(excludes[e]) >= 0) { skip = true; break; }
+                                }
+                                if (skip) continue;
+                            }
+                            if (label.indexOf(key) >= 0) {
                                 var val = (pairs[i][1] || '').trim();
                                 if (val) return val;
                             }
@@ -897,14 +905,14 @@ object HuaweiJsScripts {
                 }
 
                 // 2. Fallback to 2-column label/value pairs (includes exact WE Egypt DN8245V-56 labels)
-                if (!downRate) downRate = findPairValue(['downstream line rate', 'downstream actual rate', 'downstream current rate', 'actual data rate(down)', 'line rate (down)', 'downstream rate', 'actual rate(kbps)', 'down rate']);
-                if (!upRate) upRate = findPairValue(['upstream line rate', 'upstream actual rate', 'upstream current rate', 'actual data rate(up)', 'line rate (up)', 'upstream rate', 'up rate']);
-                if (!maxDown) maxDown = findPairValue(['maximum downstream rate', 'downstream attainable', 'downstream max', 'max attainable', 'attainable rate(kbps)']);
-                if (!maxUp) maxUp = findPairValue(['maximum upstream rate', 'upstream attainable', 'upstream max']);
-                if (!snrDown) snrDown = normDbJs(findPairValue(['downstream noise safety coefficient', 'downstream noise margin', 'downstream snr', 'snr margin(db)', 'snr margin', 'noise safety coefficient', 'noise margin', 'snrm', 's/n', 'margin', 'signal/noise']), false);
-                if (!snrUp) snrUp = normDbJs(findPairValue(['upstream noise safety coefficient', 'upstream noise margin', 'upstream snr', 'upstream margin']), false);
-                if (!attDown) attDown = normDbJs(findPairValue(['downstream line attenuation', 'downstream attenuation', 'line attenuation(db)', 'line attenuation', 'attenuation']), false);
-                if (!attUp) attUp = normDbJs(findPairValue(['upstream line attenuation', 'upstream attenuation']), false);
+                if (!downRate) downRate = findPairValue(['downstream line rate', 'downstream actual rate', 'downstream current rate', 'actual data rate(down)', 'line rate (down)', 'downstream rate', 'actual rate(kbps)', 'down rate'], ['upstream', 'uplink', 'max ', 'maximum', 'attain']);
+                if (!upRate) upRate = findPairValue(['upstream line rate', 'upstream actual rate', 'upstream current rate', 'actual data rate(up)', 'line rate (up)', 'upstream rate', 'up rate'], ['downstream', 'downlink', 'max ', 'maximum', 'attain']);
+                if (!maxDown) maxDown = findPairValue(['maximum downstream rate', 'downstream attainable', 'downstream max', 'max attainable', 'attainable rate(kbps)'], ['upstream', 'uplink']);
+                if (!maxUp) maxUp = findPairValue(['maximum upstream rate', 'upstream attainable', 'upstream max'], ['downstream', 'downlink']);
+                if (!snrDown) snrDown = normDbJs(findPairValue(['downstream noise safety coefficient', 'downstream noise margin', 'downstream snr', 'snr margin(db)', 'snr margin', 'noise safety coefficient', 'noise margin', 'snrm', 's/n', 'margin', 'signal/noise'], ['upstream', 'uplink']), false);
+                if (!snrUp) snrUp = normDbJs(findPairValue(['upstream noise safety coefficient', 'upstream noise margin', 'upstream snr', 'upstream margin'], ['downstream', 'downlink']), false);
+                if (!attDown) attDown = normDbJs(findPairValue(['downstream line attenuation', 'downstream attenuation', 'line attenuation(db)', 'line attenuation', 'attenuation'], ['upstream', 'uplink']), false);
+                if (!attUp) attUp = normDbJs(findPairValue(['upstream line attenuation', 'upstream attenuation'], ['downstream', 'downlink']), false);
                 if (!uptime) uptime = findPairValue(['dsl up time']);
                 if (!dslStatus) dslStatus = findPairValue(['dsl synchronization status', 'line standard', 'dsl status', 'line status', 'modulation']);
                 // Fallback: scan tables for a real non-LAN WAN IPv4 if still missing on waninfo_tedata.asp
@@ -1839,22 +1847,24 @@ object HuaweiJsScripts {
                         (bodyLow.indexOf('404') >= 0 && bodyLow.indexOf('not found') >= 0 && bodyLow.length < 350)) {
                         continue;
                     }
-                    var isResetPage = url.indexOf('/reset/') >= 0 ||
+                    var isResetPage = url.indexOf('devicemanagement') >= 0 ||
+                        url.indexOf('/reset/') >= 0 ||
                         url.indexOf('reset.asp') >= 0 ||
                         url.indexOf('reset_tedata') >= 0 ||
                         url.indexOf('reboot') >= 0 ||
                         url.indexOf('restart') >= 0 ||
-                        d.querySelector('#btnReboot, #RebootButton, #btnRestart, form[action*="ResetBoard" i]') !== null;
+                        d.querySelector('#btnReboot, #RebootButton, #btnRestart, #btnRebootDevice, form[action*="ResetBoard" i]') !== null;
                     if (!isResetPage) continue;
 
                     var btn = d.querySelector(
-                        '#btnReboot, #RebootButton, #reboot, #Reboot, #btnRestart, #RestartButton, #Restart, #btnReset, ' +
+                        '#btnReboot, #RebootButton, #btnRebootDevice, #reboot, #Reboot, #btnRestart, #RestartButton, #Restart, #btnReset, #ResetONT, ' +
                         'input[value*="Reboot" i], input[value*="Restart" i], ' +
                         'button[id*="reboot" i], button[id*="restart" i], ' +
                         'input[id*="reboot" i], input[id*="restart" i], ' +
-                        'input[onclick*="Reboot" i], button[onclick*="Reboot" i], ' +
-                        'input[onclick*="Restart" i], button[onclick*="Restart" i], ' +
-                        'input[onclick*="ResetBoard" i], button[onclick*="ResetBoard" i]'
+                        'input[onclick*="Reboot" i], button[onclick*="Reboot" i], a[onclick*="Reboot" i], ' +
+                        'input[onclick*="Restart" i], button[onclick*="Restart" i], a[onclick*="Restart" i], ' +
+                        'input[onclick*="ResetBoard" i], button[onclick*="ResetBoard" i], ' +
+                        'input[onclick*="ResetONT" i], button[onclick*="ResetONT" i], a[onclick*="ResetONT" i]'
                     );
                     if (btn && isDangerousFactoryReset(elementMeta(btn))) btn = null;
 
@@ -1872,6 +1882,7 @@ object HuaweiJsScripts {
                             if (lowLbl.indexOf('reboot') >= 0 ||
                                 lowLbl.indexOf('restart') >= 0 ||
                                 lowLbl.indexOf('resetboard') >= 0 ||
+                                lowLbl.indexOf('resetont') >= 0 ||
                                 lowLbl.indexOf('إعادة التشغيل') >= 0 ||
                                 lowLbl.indexOf('اعادة التشغيل') >= 0 ||
                                 lowLbl.indexOf('إعادة تشغيل') >= 0) {
@@ -1890,7 +1901,7 @@ object HuaweiJsScripts {
                     }
 
                     // Try known safe Huawei DN8245V-56 Reboot JS handlers (never factory/restore/default)
-                    var fnNames = ['Reboot', 'Restart', 'SubmitReboot', 'RebootDevice', 'RestartDevice', 'ResetBoard', 'btnRebootClick', 'clickReboot', 'DoReboot', 'OnReboot'];
+                    var fnNames = ['Reboot', 'Restart', 'SubmitReboot', 'RebootDevice', 'RestartDevice', 'ResetBoard', 'ResetONT', 'btnRebootClick', 'clickReboot', 'DoReboot', 'OnReboot'];
                     for (var fi = 0; fi < fnNames.length; fi++) {
                         var fnName = fnNames[fi];
                         if (typeof w[fnName] === 'function') {

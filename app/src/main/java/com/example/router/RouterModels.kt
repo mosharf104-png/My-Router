@@ -213,8 +213,9 @@ enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val
     PORT_FORWARDING("تحويل المنافذ و DMZ", listOf("port mapping", "port forward", "dmz", "upnp"), listOf("/html/bbsp/portmapping/portmapping.asp", "/html/bbsp/dmz/dmz.asp")),
     REBOOT(
         "إعادة تشغيل الراوتر",
-        listOf("reset/reset.asp", "reset_tedata.asp", "reboot.asp", "restart.asp"),
+        listOf("devicemanagement", "reset/reset.asp", "reset_tedata.asp", "reboot.asp", "restart.asp"),
         listOf(
+            "/html/ssmp/devicemanagement/devicemanagement.asp",
             "/html/ssmp/reset/reset_tedata.asp",
             "/html/ssmp/reset/reset.asp",
             "/html/ssmp/reboot/reboot.asp",
