@@ -109,6 +109,13 @@ class RouterManager(private val context: Context) {
     private val _lastSyncDurationMs = MutableStateFlow<Long?>(null)
     val lastSyncDurationMs: StateFlow<Long?> = _lastSyncDurationMs.asStateFlow()
 
+    private val deviceScheduleStore = DeviceScheduleStore(context)
+    private val _deviceSchedules = MutableStateFlow<List<DeviceSchedule>>(deviceScheduleStore.loadAll())
+    val deviceSchedules: StateFlow<List<DeviceSchedule>> = _deviceSchedules.asStateFlow()
+
+    private val _parentalControlStatus = MutableStateFlow(ParentalControlProbeState())
+    val parentalControlStatus: StateFlow<ParentalControlProbeState> = _parentalControlStatus.asStateFlow()
+
     private var wifiNetwork: Network? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -639,8 +646,10 @@ class RouterManager(private val context: Context) {
                 serialNumber = optNonBlank("serial") ?: prev.serialNumber,
                 uptime = optNonBlank("uptime") ?: prev.uptime,
                 wanIp = optNonBlank("wanIp")?.takeIf { RouterSecurityHelper.isValidWanIpv4(it) } ?: prev.wanIp,
-                wanStatus = optNonBlank("wanStatus") ?: prev.wanStatus,
-                dslStatus = optNonBlank("dslStatus") ?: prev.dslStatus,
+                wanStatus = optNonBlank("wanStatus")?.takeIf { RouterSecurityHelper.isValidStatusLabel(it) }
+                    ?: prev.wanStatus?.takeIf { RouterSecurityHelper.isValidStatusLabel(it) },
+                dslStatus = optNonBlank("dslStatus")?.takeIf { RouterSecurityHelper.isValidStatusLabel(it) }
+                    ?: prev.dslStatus?.takeIf { RouterSecurityHelper.isValidStatusLabel(it) },
                 downstreamRateKbps = optNonBlank("downRate") ?: prev.downstreamRateKbps,
                 upstreamRateKbps = optNonBlank("upRate") ?: prev.upstreamRateKbps,
                 maxDownstreamKbps = optNonBlank("maxDown") ?: prev.maxDownstreamKbps,
@@ -695,39 +704,65 @@ class RouterManager(private val context: Context) {
             val ssid5 = optNonBlank("wifi5Ssid")
             val pageBand = optNonBlank("wifiPageBand")
             val enabledFlag = if (obj.has("wifiEnabled") && !obj.isNull("wifiEnabled")) obj.optBoolean("wifiEnabled") else null
+            val enabled24Flag = if (obj.has("wifi24Enabled") && !obj.isNull("wifi24Enabled")) obj.optBoolean("wifi24Enabled") else null
+            val enabled5Flag = if (obj.has("wifi5Enabled") && !obj.isNull("wifi5Enabled")) obj.optBoolean("wifi5Enabled") else null
             val hiddenFlag = if (obj.has("wifiHidden") && !obj.isNull("wifiHidden")) obj.optBoolean("wifiHidden") else null
             val hidden24Flag = if (obj.has("wifi24Hidden") && !obj.isNull("wifi24Hidden")) obj.optBoolean("wifi24Hidden") else null
             val hidden5Flag = if (obj.has("wifi5Hidden") && !obj.isNull("wifi5Hidden")) obj.optBoolean("wifi5Hidden") else null
             val channelVal = optNonBlank("wifiChannel")
+            val channel24Val = optNonBlank("wifi24Channel")
+            val channel5Val = optNonBlank("wifi5Channel")
             val securityVal = optNonBlank("wifiSecurity")
+            val security24Val = optNonBlank("wifi24Security")
+            val security5Val = optNonBlank("wifi5Security")
+
+            // Sanity filter: never accept a 2.4GHz channel (1..14) as a 5GHz channel!
+            fun isValid5gChannel(ch: String?): Boolean {
+                if (ch.isNullOrBlank()) return false
+                val n = ch.trim().toIntOrNull() ?: return true // e.g. "Auto"
+                return n == 0 || n >= 36
+            }
+
+            // Only apply page-level scalar fallbacks when the page explicitly targets a single band
+            val allow24Scalar = pageBand == "2.4GHz" || (pageBand == null && ssid24 != null && ssid5 == null)
+            val allow5Scalar = pageBand == "5GHz" || (pageBand == null && ssid5 != null && ssid24 == null)
 
             val bandsMap = _liveWifiBands.value.associateBy { it.bandLabel }.toMutableMap()
-            if (ssid24 != null || pageBand == "2.4GHz" || hidden24Flag != null) {
+            if (ssid24 != null || pageBand == "2.4GHz" || hidden24Flag != null || channel24Val != null || security24Val != null) {
                 val existing = bandsMap["2.4GHz"]
-                val resolvedHidden = hidden24Flag ?: if (pageBand == "2.4GHz" || pageBand == null) hiddenFlag else null
                 bandsMap["2.4GHz"] = LiveWifiBand(
                     bandLabel = "2.4GHz",
                     ssid = ssid24 ?: existing?.ssid,
-                    enabled = if (pageBand == "2.4GHz" || pageBand == null) (enabledFlag ?: existing?.enabled) else existing?.enabled,
-                    hidden = resolvedHidden ?: existing?.hidden,
-                    channel = if (pageBand == "2.4GHz" || pageBand == null) (channelVal ?: existing?.channel) else existing?.channel,
-                    securityMode = if (pageBand == "2.4GHz" || pageBand == null) (securityVal ?: existing?.securityMode) else existing?.securityMode
+                    enabled = enabled24Flag ?: (if (allow24Scalar) enabledFlag else null) ?: existing?.enabled,
+                    hidden = hidden24Flag ?: (if (allow24Scalar) hiddenFlag else null) ?: existing?.hidden,
+                    channel = channel24Val ?: (if (allow24Scalar) channelVal else null) ?: existing?.channel,
+                    securityMode = security24Val ?: (if (allow24Scalar) securityVal else null) ?: existing?.securityMode
                 )
             }
-            if (ssid5 != null || pageBand == "5GHz" || hidden5Flag != null) {
+            if (ssid5 != null || pageBand == "5GHz" || hidden5Flag != null || channel5Val != null || security5Val != null) {
                 val existing = bandsMap["5GHz"]
-                val resolvedHidden = hidden5Flag ?: if (pageBand == "5GHz" || pageBand == null) hiddenFlag else null
+                val cand5Ch = (channel5Val ?: (if (allow5Scalar) channelVal else null))?.takeIf { isValid5gChannel(it) }
+                val existing5Ch = existing?.channel?.takeIf { isValid5gChannel(it) }
                 bandsMap["5GHz"] = LiveWifiBand(
                     bandLabel = "5GHz",
                     ssid = ssid5 ?: existing?.ssid,
-                    enabled = if (pageBand == "5GHz" || pageBand == null) (enabledFlag ?: existing?.enabled) else existing?.enabled,
-                    hidden = resolvedHidden ?: existing?.hidden,
-                    channel = if (pageBand == "5GHz" || pageBand == null) (channelVal ?: existing?.channel) else existing?.channel,
-                    securityMode = if (pageBand == "5GHz" || pageBand == null) (securityVal ?: existing?.securityMode) else existing?.securityMode
+                    enabled = enabled5Flag ?: (if (allow5Scalar) enabledFlag else null) ?: existing?.enabled,
+                    hidden = hidden5Flag ?: (if (allow5Scalar) hiddenFlag else null) ?: existing?.hidden,
+                    channel = cand5Ch ?: existing5Ch,
+                    securityMode = security5Val ?: (if (allow5Scalar) securityVal else null) ?: existing?.securityMode
                 )
             }
             if (bandsMap.isNotEmpty()) {
                 _liveWifiBands.value = bandsMap.values.sortedBy { it.bandLabel }
+            }
+
+            obj.optJSONArray("wifiDiag")?.let { arr ->
+                if (arr.length() > 0) {
+                    val diagStr = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }.joinToString(" | ")
+                    if (diagStr.isNotBlank()) {
+                        logMessage("تشخيص Wi-Fi: $diagStr")
+                    }
+                }
             }
 
             logMessage("تم تحديث القراءات الحقيقية من الراوتر (${updatedInfo.extractionNote})")
@@ -1127,6 +1162,52 @@ class RouterManager(private val context: Context) {
 
     fun loadCredentials(): RouterSecurityHelper.SavedCredentials =
         RouterSecurityHelper.loadCredentials(context, _gatewayIp.value)
+
+    fun upsertDeviceSchedule(schedule: DeviceSchedule) {
+        val normMac = RouterSecurityHelper.normalizeMac(schedule.macAddress)
+        if (!RouterSecurityHelper.isValidMacAddress(normMac)) return
+        val normalized = schedule.copy(macAddress = normMac)
+        val current = _deviceSchedules.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == normalized.id || RouterSecurityHelper.normalizeMac(it.macAddress) == normMac }
+        if (idx >= 0) current[idx] = normalized else current.add(normalized)
+        _deviceSchedules.value = current
+        deviceScheduleStore.saveAll(current)
+        logMessage("تم حفظ موعد الرقابة الأبوية: ${normalized.deviceName} (${DeviceScheduleEvaluator.windowDescriptionAr(normalized)})")
+    }
+
+    fun deleteDeviceSchedule(scheduleId: String) {
+        val updated = _deviceSchedules.value.filterNot { it.id == scheduleId }
+        _deviceSchedules.value = updated
+        deviceScheduleStore.saveAll(updated)
+        logMessage("تم حذف موعد الرقابة الأبوية")
+    }
+
+    fun toggleDeviceSchedule(scheduleId: String, enabled: Boolean) {
+        val updated = _deviceSchedules.value.map {
+            if (it.id == scheduleId) it.copy(enabled = enabled) else it
+        }
+        _deviceSchedules.value = updated
+        deviceScheduleStore.saveAll(updated)
+    }
+
+    fun recordScheduleExecution(scheduleId: String, action: String, statusMessage: String) {
+        val ts = timestampNow()
+        val updated = _deviceSchedules.value.map {
+            if (it.id == scheduleId) {
+                it.copy(
+                    lastAction = action,
+                    lastExecutedAt = ts,
+                    lastStatusMessage = statusMessage
+                )
+            } else it
+        }
+        _deviceSchedules.value = updated
+        deviceScheduleStore.saveAll(updated)
+    }
+
+    fun setParentalControlProbeState(state: ParentalControlProbeState) {
+        _parentalControlStatus.value = state
+    }
 
     fun clearSavedCredentials(): Boolean {
         val res = RouterSecurityHelper.clearCredentials(context)

@@ -267,6 +267,7 @@ object HuaweiResponseParser {
             matchGroup("(?:UpstreamAttenuation|LineAttenuationUp|AttenuationUp|UpAttenuation)\\s*[:=]\\s*[\"']?(-?[\\d.]{1,6})")
         )
         var dslStatus = matchGroup("(?:LinkStatus|DslStatus|X_HW_DslStatus|ConnectionStatus)\\s*[:=]\\s*[\"']([^\"']{2,32})[\"']")
+            ?.takeIf { RouterSecurityHelper.isValidStatusLabel(it) }
         var wanIp = matchGroup("(?:ExternalIPAddress|IPv4IPAddress|WanIP|IPAddress)\\s*[:=]\\s*[\"'](\\d{1,3}(?:\\.\\d{1,3}){3})[\"']")
             ?.takeIf { RouterSecurityHelper.isValidWanIpv4(it) }
 
@@ -313,7 +314,9 @@ object HuaweiResponseParser {
                     snrUp == null && n != null && lbl.contains("upstream") && (lbl.contains("snr") || lbl.contains("noise") || lbl.contains("safety coefficient")) -> snrUp = RouterSecurityHelper.normalizeDbMetric(v)
                     attDown == null && n != null && lbl.contains("downstream") && lbl.contains("attenuation") -> attDown = RouterSecurityHelper.normalizeDbMetric(v)
                     attUp == null && n != null && lbl.contains("upstream") && lbl.contains("attenuation") -> attUp = RouterSecurityHelper.normalizeDbMetric(v)
-                    dslStatus == null && (lbl.contains("synchronization status") || lbl.contains("line status") || lbl.contains("dsl status") || lbl.contains("line standard") || lbl.contains("modulation")) -> dslStatus = v
+                    dslStatus == null &&
+                        (lbl.contains("synchronization status") || lbl.contains("line status") || lbl.contains("dsl status") || lbl.contains("line standard") || lbl.contains("modulation")) &&
+                        RouterSecurityHelper.isValidStatusLabel(v) -> dslStatus = v
                     wanIp == null && (lbl.contains("wan ip") || lbl.contains("external ip")) && RouterSecurityHelper.isValidWanIpv4(v) -> wanIp = v
                 }
             }
@@ -329,19 +332,29 @@ object HuaweiResponseParser {
         var wifi24Hidden: Boolean? = null
         var wifi5Hidden: Boolean? = null
         var wifiEnabled: Boolean? = null
+        var wifi24Enabled: Boolean? = null
+        var wifi5Enabled: Boolean? = null
         var wifiChannel: String? = null
+        var wifi24Channel: String? = null
+        var wifi5Channel: String? = null
         var wifiSecurity: String? = null
+        var wifi24Security: String? = null
+        var wifi5Security: String? = null
 
-        // Check Huawei JS SSIDAdvertisementEnabled / wlHide fields (0/false for advertisement = HIDDEN!)
+        // Check Huawei JS SSIDAdvertisementEnabled (0/false = HIDDEN!)
         val ssidAdvMatch = Regex("SSIDAdvertisementEnabled\\s*[\"']?\\s*[:=]\\s*[\"']?(0|1|true|false)", RegexOption.IGNORE_CASE).find(html)
         if (ssidAdvMatch != null) {
             val v = ssidAdvMatch.groupValues[1].lowercase()
-            wifiHidden = (v == "0" || v == "false")
+            val h = (v == "0" || v == "false")
+            if (is5g) wifi5Hidden = h else if (is24g) wifi24Hidden = h else wifiHidden = h
         }
-        val wlHideMatch = Regex("(?:wlHide|HideBroadcast|HideSSID)\\s*[\"']?\\s*[:=]\\s*[\"']?(0|1|true|false)", RegexOption.IGNORE_CASE).find(html)
-        if (wifiHidden == null && wlHideMatch != null) {
-            val v = wlHideMatch.groupValues[1].lowercase()
-            wifiHidden = (v == "1" || v == "true")
+        val explicitHideMatch = Regex("(?:HideBroadcast|HideSSID)\\s*[\"']?\\s*[:=]\\s*[\"']?(0|1|true|false)", RegexOption.IGNORE_CASE).find(html)
+        if (explicitHideMatch != null) {
+            val v = explicitHideMatch.groupValues[1].lowercase()
+            val h = (v == "1" || v == "true")
+            if (is5g && wifi5Hidden == null) wifi5Hidden = h
+            else if (is24g && wifi24Hidden == null) wifi24Hidden = h
+            else if (wifiHidden == null) wifiHidden = h
         }
 
         // Parse per-band Huawei stWlan / WlanInfo / WlanBasic JS constructor rows if present
@@ -351,7 +364,7 @@ object HuaweiResponseParser {
             val bLow = body.lowercase()
             val objIs5 = bLow.contains("wlanconfiguration.5") || bLow.contains("wlan5") || bLow.contains("5g")
             val advM = Regex("[\"'](0|1)[\"']\\s*,\\s*[\"'](?:none|basic|wpa|11i|wpa2|wpaand11i)", RegexOption.IGNORE_CASE).find(body)
-            val explicitHide = Regex("(?:wlHide|HideBroadcast)\\s*[:=]\\s*[\"']?(0|1|true|false)", RegexOption.IGNORE_CASE).find(body)
+            val explicitHide = Regex("HideBroadcast\\s*[:=]\\s*[\"']?(0|1|true|false)", RegexOption.IGNORE_CASE).find(body)
             val objHidden: Boolean? = when {
                 explicitHide != null -> explicitHide.groupValues[1].let { it == "1" || it.equals("true", true) }
                 advM != null -> advM.groupValues[1] == "0"
@@ -363,21 +376,61 @@ object HuaweiResponseParser {
             }
         }
 
-        // Parse HTML checkboxes carefully: check "hide" BEFORE "broadcast" so HideBroadcast is NEVER inverted!
-        val cbRegex = Regex("<input[^>]*type\\s*=\\s*[\"']?checkbox[\"']?[^>]*>", RegexOption.IGNORE_CASE)
-        for (cbm in cbRegex.findAll(html)) {
-            val tag = cbm.value
-            val tagLow = tag.lowercase()
-            val isChecked = Regex("\\bchecked\\b", RegexOption.IGNORE_CASE).containsMatchIn(tag)
-            if (wifiHidden == null && (tagLow.contains("hide") || tagLow.contains("broadcast") || tagLow.contains("advertisement"))) {
-                wifiHidden = if (tagLow.contains("hide")) isChecked else !isChecked
-            }
-            if (wifiEnabled == null && (tagLow.contains("enablessid") || tagLow.contains("wlenbl") || tagLow.contains("wl_enable"))) {
-                wifiEnabled = isChecked
+        // Check label-aware HTML table rows containing checkbox inputs FIRST (handles #wlHide on WE DN8245V-56!)
+        val cbTagRegex = Regex("<input[^>]*type\\s*=\\s*[\"']?checkbox[\"']?[^>]*>", RegexOption.IGNORE_CASE)
+        for (rowMatch in TABLE_ROW_REGEX.findAll(html)) {
+            val rowHtml = rowMatch.groupValues[1]
+            val rowTextLow = rowHtml.replace(TAG_STRIP_REGEX, " ").replace("&nbsp;", " ").replace(Regex("\\s+"), " ").trim().lowercase()
+            for (cbm in cbTagRegex.findAll(rowHtml)) {
+                val tag = cbm.value
+                val tagLow = tag.lowercase()
+                val isChecked = Regex("\\bchecked\\b", RegexOption.IGNORE_CASE).containsMatchIn(tag)
+                val hasHideLabel = Regex("hide|hidden|إخفاء|مخف").containsMatchIn(rowTextLow)
+                val hasBcLabel = Regex("broadcast|advertis|enable ssid|بث|إظهار|show").containsMatchIn(rowTextLow)
+                val isVisCheckbox = tagLow.contains("hide") || tagLow.contains("broadcast") || tagLow.contains("advertis") || hasHideLabel || hasBcLabel
+                if (isVisCheckbox) {
+                    val h = when {
+                        hasHideLabel && !hasBcLabel -> isChecked
+                        hasBcLabel -> !isChecked
+                        tagLow.contains("hidebroadcast") || tagLow.contains("hidessid") -> isChecked
+                        tagLow.contains("broadcast") || tagLow.contains("advertis") -> !isChecked
+                        tagLow.contains("wlhide") -> !isChecked
+                        else -> isChecked
+                    }
+                    if (is5g && wifi5Hidden == null) wifi5Hidden = h
+                    else if (is24g && wifi24Hidden == null) wifi24Hidden = h
+                    else if (wifiHidden == null) wifiHidden = h
+                }
+                if (tagLow.contains("enablessid") || tagLow.contains("wlenbl") || tagLow.contains("wl_enable")) {
+                    if (is5g && wifi5Enabled == null) wifi5Enabled = isChecked
+                    else if (is24g && wifi24Enabled == null) wifi24Enabled = isChecked
+                    else if (wifiEnabled == null) wifiEnabled = isChecked
+                }
             }
         }
 
-        // Parse HTML table rows for Wi-Fi visibility (supports both Hide and Broadcast/Advertisement wording)
+        // Fallback: bare HTML checkboxes outside <tr> rows
+        for (cbm in cbTagRegex.findAll(html)) {
+            val tag = cbm.value
+            val tagLow = tag.lowercase()
+            val isChecked = Regex("\\bchecked\\b", RegexOption.IGNORE_CASE).containsMatchIn(tag)
+            if (tagLow.contains("hidebroadcast") || tagLow.contains("hidessid") || tagLow.contains("broadcast") || tagLow.contains("advertis") || tagLow.contains("wlhide")) {
+                val h = when {
+                    tagLow.contains("hidebroadcast") || tagLow.contains("hidessid") -> isChecked
+                    else -> !isChecked
+                }
+                if (is5g && wifi5Hidden == null) wifi5Hidden = h
+                else if (is24g && wifi24Hidden == null) wifi24Hidden = h
+                else if (wifiHidden == null) wifiHidden = h
+            }
+            if (tagLow.contains("enablessid") || tagLow.contains("wlenbl") || tagLow.contains("wl_enable")) {
+                if (is5g && wifi5Enabled == null) wifi5Enabled = isChecked
+                else if (is24g && wifi24Enabled == null) wifi24Enabled = isChecked
+                else if (wifiEnabled == null) wifiEnabled = isChecked
+            }
+        }
+
+        // Parse HTML table rows for Wi-Fi visibility wording (supports both Hide and Broadcast/Advertisement, English & Arabic)
         for (rowMatch in TABLE_ROW_REGEX.findAll(html)) {
             val cells = cellRegex.findAll(rowMatch.groupValues[1])
                 .map { it.groupValues[1].replace(TAG_STRIP_REGEX, " ").replace("&nbsp;", " ").replace(Regex("\\s+"), " ").trim() }
@@ -386,14 +439,14 @@ object HuaweiResponseParser {
             if (cells.size < 2) continue
             val lbl = cells[0].lowercase()
             val valLow = cells[1].lowercase()
-            val truthy = valLow in setOf("1", "yes", "on", "true", "enabled", "enable", "hidden", "مخفية", "مخفي", "مفعل")
-            val falsy = valLow in setOf("0", "no", "off", "false", "disabled", "disable", "visible", "shown", "ظاهرة", "ظاهر", "معطل")
+            val truthy = valLow in setOf("1", "yes", "on", "true", "enabled", "enable", "hidden", "مخفية", "مخفي", "مفعل", "نعم")
+            val falsy = valLow in setOf("0", "no", "off", "false", "disabled", "disable", "visible", "shown", "ظاهرة", "ظاهر", "معطل", "غير مفعل", "مغلق", "إيقاف", "لا")
             if (lbl.contains("hide ssid") || lbl.contains("hide broadcast") || lbl.contains("hidden ssid") || lbl.contains("إخفاء الشبكة")) {
                 if (truthy || falsy) {
                     val h = truthy
                     if (is5g) wifi5Hidden = h else if (is24g) wifi24Hidden = h else if (wifiHidden == null) wifiHidden = h
                 }
-            } else if (lbl.contains("ssid advertisement") || lbl.contains("ssid broadcast") || lbl.contains("broadcast ssid") || lbl.contains("enable broadcast")) {
+            } else if (lbl.contains("ssid advertisement") || lbl.contains("ssid broadcast") || lbl.contains("broadcast ssid") || lbl.contains("enable broadcast") || lbl.contains("بث الشبكة")) {
                 if (truthy || falsy) {
                     val h = falsy
                     if (is5g) wifi5Hidden = h else if (is24g) wifi24Hidden = h else if (wifiHidden == null) wifiHidden = h
@@ -401,15 +454,32 @@ object HuaweiResponseParser {
             } else if (lbl.contains("visibility") && (valLow.contains("hidden") || valLow.contains("hide") || valLow.contains("visible"))) {
                 val h = valLow.contains("hidden") || valLow.contains("hide")
                 if (is5g) wifi5Hidden = h else if (is24g) wifi24Hidden = h else if (wifiHidden == null) wifiHidden = h
-            } else if (wifiChannel == null && (lbl == "channel" || lbl.contains("current channel"))) {
-                wifiChannel = cells[1]
-            } else if (wifiSecurity == null && (lbl.contains("authentication") || lbl.contains("encryption") || lbl.contains("security mode"))) {
-                wifiSecurity = cells[1]
+            } else if (lbl == "channel" || lbl.contains("current channel")) {
+                val ch = cells[1]
+                if (is5g && wifi5Channel == null) wifi5Channel = ch
+                else if (is24g && wifi24Channel == null) wifi24Channel = ch
+                else if (wifiChannel == null) wifiChannel = ch
+            } else if (lbl.contains("authentication") || lbl.contains("encryption") || lbl.contains("security mode")) {
+                val sec = cells[1]
+                if (is5g && wifi5Security == null) wifi5Security = sec
+                else if (is24g && wifi24Security == null) wifi24Security = sec
+                else if (wifiSecurity == null) wifiSecurity = sec
             }
         }
 
-        if (is5g && wifi5Hidden == null && wifiHidden != null) wifi5Hidden = wifiHidden
-        if (is24g && wifi24Hidden == null && wifiHidden != null) wifi24Hidden = wifiHidden
+        if (is5g) {
+            if (wifi5Hidden == null && wifiHidden != null) wifi5Hidden = wifiHidden
+            if (wifiHidden == null && wifi5Hidden != null) wifiHidden = wifi5Hidden
+            if (wifi5Enabled == null && wifiEnabled != null) wifi5Enabled = wifiEnabled
+            if (wifi5Channel == null && wifiChannel != null) wifi5Channel = wifiChannel
+            if (wifi5Security == null && wifiSecurity != null) wifi5Security = wifiSecurity
+        } else if (is24g) {
+            if (wifi24Hidden == null && wifiHidden != null) wifi24Hidden = wifiHidden
+            if (wifiHidden == null && wifi24Hidden != null) wifiHidden = wifi24Hidden
+            if (wifi24Enabled == null && wifiEnabled != null) wifi24Enabled = wifiEnabled
+            if (wifi24Channel == null && wifiChannel != null) wifi24Channel = wifiChannel
+            if (wifi24Security == null && wifiSecurity != null) wifi24Security = wifiSecurity
+        }
 
         val hasAnything = listOf(
             model, hwVer, swVer, serial, uptime, downRate, upRate, maxDown, maxUp,
@@ -441,13 +511,23 @@ object HuaweiResponseParser {
                     put("wifi24Ssid", ssid)
                     if (is24g) put("wifiPageBand", "2.4GHz")
                 }
+            } else if (is5g) {
+                put("wifiPageBand", "5GHz")
+            } else if (is24g) {
+                put("wifiPageBand", "2.4GHz")
             }
             wifiEnabled?.let { put("wifiEnabled", it) }
+            wifi24Enabled?.let { put("wifi24Enabled", it) }
+            wifi5Enabled?.let { put("wifi5Enabled", it) }
             wifiHidden?.let { put("wifiHidden", it) }
             wifi24Hidden?.let { put("wifi24Hidden", it) }
             wifi5Hidden?.let { put("wifi5Hidden", it) }
             wifiChannel?.let { put("wifiChannel", it) }
+            wifi24Channel?.let { put("wifi24Channel", it) }
+            wifi5Channel?.let { put("wifi5Channel", it) }
             wifiSecurity?.let { put("wifiSecurity", it) }
+            wifi24Security?.let { put("wifi24Security", it) }
+            wifi5Security?.let { put("wifi5Security", it) }
             put("docsScanned", 1)
             put("rowsScanned", 1)
             put("pageUrl", path)

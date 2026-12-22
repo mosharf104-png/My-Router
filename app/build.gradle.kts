@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.weroutercontrol.kxmpzq"
     minSdk = 24
     targetSdk = 37
-    versionCode = 12
-    versionName = "2.10"
+    versionCode = 13
+    versionName = "2.11"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

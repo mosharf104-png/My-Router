@@ -19,6 +19,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RebootStage
@@ -188,18 +190,19 @@ fun DashboardTab(
                     }
                 },
                 enabled = !actionStatus.isBusy,
-                modifier = Modifier.weight(1f).height(50.dp).testTag("dashboard_sync_all_button"),
+                modifier = Modifier.weight(1f).heightIn(min = 50.dp).testTag("dashboard_sync_all_button"),
                 shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
             ) {
                 if (actionStatus.isBusy) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("جارِ السحب...", fontWeight = FontWeight.Bold)
+                    Text("جارِ السحب...", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 } else {
                     Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("تحديث كل البيانات", fontWeight = FontWeight.Bold)
+                    Text("تحديث البيانات", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
 
@@ -213,12 +216,13 @@ fun DashboardTab(
                     }
                 },
                 enabled = !actionStatus.isBusy,
-                modifier = Modifier.weight(1f).height(50.dp).testTag("dashboard_refresh_info_button"),
-                shape = RoundedCornerShape(12.dp)
+                modifier = Modifier.weight(1f).heightIn(min = 50.dp).testTag("dashboard_refresh_info_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp)
             ) {
                 Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("فحص الخط", fontWeight = FontWeight.Bold)
+                Text("فحص الخط", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
 
@@ -245,7 +249,7 @@ fun DashboardTab(
                     val healthColor = when {
                         info.lineHealthLabel.startsWith("ممتاز") -> StatusOnline
                         info.lineHealthLabel.startsWith("جيد") -> Band5Color
-                        info.lineHealthLabel.startsWith("ضعيف") -> StatusOffline
+                        info.lineHealthLabel.startsWith("سيئ") || info.lineHealthLabel.startsWith("ضعيف") -> StatusOffline
                         else -> StatusWarning
                     }
                     Surface(
@@ -292,22 +296,25 @@ fun DashboardTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     LineSpeedTile(
-                        title = "التشويش (SNR تنزيل)",
+                        title = "تشويش التنزيل",
                         value = formatSnrDb(info.snrDownDb),
-                        subtitle = info.attenuationDownDb?.let { "التوهين: $it dB" } ?: "كلما زاد كان أثبت",
+                        subtitle = info.attenuationDownDb?.let { "SNR • التوهين: $it dB" } ?: "SNR • هامش الضوضاء",
                         icon = Icons.Default.SignalCellularAlt,
                         tint = snrDownColor,
                         modifier = Modifier.weight(1f).testTag("metric_snr_down")
                     )
                     LineSpeedTile(
-                        title = "التشويش (SNR رفع)",
+                        title = "تشويش الرفع",
                         value = formatSnrDb(info.snrUpDb),
-                        subtitle = info.attenuationUpDb?.let { "التوهين: $it dB" } ?: "هامش الضوضاء",
+                        subtitle = info.attenuationUpDb?.let { "SNR • التوهين: $it dB" } ?: "SNR • هامش الضوضاء",
                         icon = Icons.Default.SignalCellularAlt,
                         tint = snrUpColor,
                         modifier = Modifier.weight(1f).testTag("metric_snr_up")
                     )
                 }
+
+                // Clear SNR Reference Scale Card requested by the user
+                SnrReferenceGuideCard(currentDownSnrRaw = info.snrDownDb)
 
                 if (info.downstreamRateKbps == null && info.upstreamRateKbps == null && info.snrDownDb == null) {
                     Text(
@@ -338,13 +345,15 @@ fun DashboardTab(
                     info.serialNumber?.let { InfoRow("الرقم التسلسلي (SN)", it, Icons.Default.QrCode) }
                     info.hardwareVersion?.let { InfoRow("إصدار العتاد", it, Icons.Default.Hardware) }
                     info.softwareVersion?.let { InfoRow("إصدار البرنامج", it, Icons.Default.Memory) }
-                    InfoRow("حالة خط DSL / WAN", info.dslStatus ?: info.wanStatus ?: "—", Icons.Default.CheckCircle)
+                    val safeStatus = listOf(info.dslStatus, info.wanStatus)
+                        .firstOrNull { RouterSecurityHelper.isValidStatusLabel(it) } ?: "—"
+                    InfoRow("حالة خط DSL / WAN", safeStatus, Icons.Default.CheckCircle)
                     info.wanIp?.let { InfoRow("عنوان WAN IP", it, Icons.Default.Language) }
                     info.uptime?.let { InfoRow("مدة التشغيل", it, Icons.Default.Timer) }
                     info.maxDownstreamKbps?.let { InfoRow("أقصى سرعة تنزيل للخط", formatSpeedWithMbps(it), Icons.AutoMirrored.Filled.TrendingUp) }
                     info.maxUpstreamKbps?.let { InfoRow("أقصى سرعة رفع للخط", formatSpeedWithMbps(it), Icons.AutoMirrored.Filled.TrendingUp) }
-                    info.attenuationDownDb?.let { InfoRow("التوهين تنزيل (Attenuation Down)", "${formatSnrDb(it)}", Icons.Default.Timeline) }
-                    info.attenuationUpDb?.let { InfoRow("التوهين رفع (Attenuation Up)", "${formatSnrDb(it)}", Icons.Default.Timeline) }
+                    info.attenuationDownDb?.let { InfoRow("التوهين تنزيل (Attenuation)", formatSnrDb(it), Icons.Default.Timeline) }
+                    info.attenuationUpDb?.let { InfoRow("التوهين رفع (Attenuation)", formatSnrDb(it), Icons.Default.Timeline) }
                 }
             }
         }
@@ -517,18 +526,102 @@ fun InfoRow(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(0.46f)
         ) {
             Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-            Text(text = label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-        Text(text = value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = valueColor)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = valueColor,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(0.54f)
+        )
+    }
+}
+
+@Composable
+private fun SnrReferenceGuideCard(currentDownSnrRaw: String?) {
+    val snrVal = RouterSecurityHelper.normalizeDbMetric(currentDownSnrRaw)?.toDoubleOrNull()
+    val tiers = listOf(
+        Triple("أقل من 6 dB", "سيئ (تقطيع)", StatusOffline) to (snrVal != null && snrVal < 6.0),
+        Triple("6 – 10 dB", "طبيعي / مقبول", StatusWarning) to (snrVal != null && snrVal >= 6.0 && snrVal < 10.0),
+        Triple("10 – 15 dB", "جيد ومستقر", Band5Color) to (snrVal != null && snrVal >= 10.0 && snrVal < 15.0),
+        Triple("أعلى من 15 dB", "ممتاز", StatusOnline) to (snrVal != null && snrVal >= 15.0)
+    )
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().testTag("snr_reference_guide_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "دليل قيم التشويش (SNR Margin) — كلما زاد كان الخط أثبت:",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            tiers.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    pair.forEach { (meta, isActive) ->
+                        val (range, label, color) = meta
+                        Surface(
+                            color = if (isActive) color.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(color)
+                                )
+                                Column {
+                                    Text(
+                                        text = label + if (isActive) " (خطك)" else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                        color = if (isActive) color else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = range,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -601,11 +694,11 @@ private fun formatSpeedSubtitle(currentRaw: String?, maxRaw: String?): String {
     val curNum = currentRaw?.let { Regex("(\\d+(?:\\.\\d+)?)").find(it)?.value?.toDoubleOrNull() }
     val maxNum = maxRaw?.let { Regex("(\\d+(?:\\.\\d+)?)").find(it)?.value?.toDoubleOrNull() }
     return when {
-        curNum != null && maxNum != null -> {
-            val maxMbps = if (maxRaw?.contains("mbps", ignoreCase = true) == true) maxNum else maxNum / 1000.0
-            String.format(java.util.Locale.US, "%d kbps • أقصى %.1fM", curNum.toLong(), maxMbps)
+        maxNum != null -> {
+            val maxMbps = if (maxRaw.contains("mbps", ignoreCase = true)) maxNum else maxNum / 1000.0
+            String.format(java.util.Locale.US, "أقصى تحمل للخط: %.1fM", maxMbps)
         }
-        curNum != null && currentRaw?.contains("mbps", ignoreCase = true) != true -> "${curNum.toLong()} kbps"
+        curNum != null && !currentRaw.contains("mbps", ignoreCase = true) -> "${curNum.toLong()} kbps"
         else -> "بانتظار القراءة"
     }
 }
@@ -618,9 +711,9 @@ private fun formatSnrDb(raw: String?): String {
 private fun snrTintColor(raw: String?): Color {
     val num = RouterSecurityHelper.normalizeDbMetric(raw)?.toDoubleOrNull() ?: return StatusWarning
     return when {
-        num >= 12.0 -> StatusOnline
-        num >= 7.0 -> Band5Color
-        num >= 5.0 -> StatusWarning
+        num >= 15.0 -> StatusOnline
+        num >= 10.0 -> Band5Color
+        num >= 6.0 -> StatusWarning
         else -> StatusOffline
     }
 }

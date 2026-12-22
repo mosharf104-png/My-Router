@@ -63,6 +63,8 @@ class HuaweiSessionEngine(
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val commandMutex = Mutex()
     private var activeJob: Job? = null
+    private var scheduleLoopJob: Job? = null
+    private val lastScheduleAttemptMs = ConcurrentHashMap<String, Long>()
     private var webView: WebView? = null
 
     private val _pendingSslPrompt = MutableStateFlow<SslErrorPrompt?>(null)
@@ -755,6 +757,8 @@ class HuaweiSessionEngine(
                         low.contains("dslinfo.asp") || low.contains("waninfo_tedata") || low.contains("waninfo.asp")
                     RouterPageTarget.DEVICE_INFO ->
                         low.contains("deviceinfo.asp") || low.contains("waninfo_tedata")
+                    RouterPageTarget.PARENTAL_CONTROL ->
+                        low.contains("parental")
                     RouterPageTarget.DNS_LAN_DHCP ->
                         low.contains("dhcp2") || low.contains("dhcpservercfg") || low.contains("lanaddress")
                     else -> false
@@ -798,6 +802,7 @@ class HuaweiSessionEngine(
             RouterAuthState.Authenticated(gatewayIp = host, baseUrl = origin, username = username)
         )
         routerManager.logMessage("تم الدخول بنجاح إلى جلسة الراوتر الدائمة ($origin)")
+        startScheduleLoop()
         syncAllDataUnlocked()
     }
 
@@ -960,9 +965,17 @@ class HuaweiSessionEngine(
                 val res = visitAndExtractOnceUnlocked(base, RouterPageTarget.CONNECTED_DEVICES, visitedInPass)
                 gotDevices = res is RouterCommandResult.Success
             }
-            if (!gotWifi24 || !gotWifi5) {
-                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة إعدادات الواي فاي...")
+            val band24Now = routerManager.liveWifiBands.value.firstOrNull { it.bandLabel == "2.4GHz" }
+            val band5Now = routerManager.liveWifiBands.value.firstOrNull { it.bandLabel == "5GHz" }
+            val needWifi24Details = !gotWifi24 || band24Now?.hidden == null || band24Now.channel == null
+            val needWifi5Details = !gotWifi5 || band5Now?.hidden == null || band5Now.channel == null
+            if (needWifi24Details) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة إعدادات واي فاي 2.4GHz...")
                 visitAndExtractOnceUnlocked(base, RouterPageTarget.WIFI_24, visitedInPass)
+            }
+            if (needWifi5Details) {
+                routerManager.setActionStatus(isBusy = true, message = "جارِ قراءة إعدادات واي فاي 5GHz...")
+                visitAndExtractOnceUnlocked(base, RouterPageTarget.WIFI_5, visitedInPass)
             }
 
             val elapsedMs = System.currentTimeMillis() - startedAt
@@ -1945,9 +1958,144 @@ class HuaweiSessionEngine(
         }
     }.also { activeJob = it }.await()
 
+    /**
+     * Checks inside the authenticated session whether WE DN8245V-56 exposes native parentalctrl pages.
+     * Never redirects the user out to a browser or WebView.
+     */
+    suspend fun probeParentalControlPage(): RouterCommandResult = engineScope.async {
+        commandMutex.withLock {
+            val base = activeBase()
+            routerManager.setActionStatus(isBusy = true, message = "جارِ فحص صفحة الرقابة الأبوية بالراوتر...")
+            try {
+                val paths = (resolveCandidatePaths(RouterPageTarget.PARENTAL_CONTROL) +
+                    listOf(
+                        "/html/bbsp/parentalctrl/parentalctrlstatus.asp",
+                        "/html/bbsp/parentalctrl/parentalctrltemplate.asp",
+                        "/html/bbsp/parentalctrl/parentalctrlmac.asp",
+                        "/html/bbsp/parentalctrl/parentalctrltime.asp"
+                    )).distinct()
+                for (path in paths) {
+                    val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 6_000, hintSelector = "table, form, input")
+                    if (loaded == null) continue
+                    val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS, timeoutMs = 2_500))
+                    if (st.optString("status") == "login") continue
+                    val raw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS, timeoutMs = 3_000)
+                    val obj = parseJson(raw)
+                    val rows = obj.optInt("rowsScanned", 0)
+                    val title = obj.optString("pageTitle", "").lowercase()
+                    if (obj.optBoolean("pageFound", false) && (rows >= 2 || title.contains("parental"))) {
+                        val note = "صفحة الرقابة الأبوية الأصلية متوفرة ($path). تُنفّذ الجداول الزمنية هنا مباشرة عبر فلترة MAC الحقيقية بالراوتر."
+                        routerManager.setParentalControlProbeState(
+                            ParentalControlProbeState(
+                                checked = true,
+                                nativeSupported = true,
+                                sourcePath = path,
+                                statusNote = note
+                            )
+                        )
+                        routerManager.logMessage("تم رصد صفحة الرقابة الأبوية الأصلية: $path (صفوف=$rows)")
+                        routerManager.setActionStatus(isBusy = false, message = note, markSuccess = true)
+                        return@withLock RouterCommandResult.Success(note)
+                    }
+                }
+                val note = "هذا الإصدار من راوتر WE لا يُظهر صفحة parentalctrl منفصلة، لذلك تُنفّذ جميع مواعيد الحظر والفتح فعليًا عبر فلترة MAC داخل الراوتر."
+                routerManager.setParentalControlProbeState(
+                    ParentalControlProbeState(
+                        checked = true,
+                        nativeSupported = false,
+                        sourcePath = null,
+                        statusNote = note
+                    )
+                )
+                routerManager.logMessage(note)
+                routerManager.setActionStatus(isBusy = false, message = note, markSuccess = true)
+                RouterCommandResult.Success(note)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val err = "تعذر فحص الرقابة الأبوية: ${e.localizedMessage ?: "خطأ غير معروف"}"
+                routerManager.setActionStatus(isBusy = false, message = err, isError = true)
+                RouterCommandResult.Failed(err)
+            } finally {
+                if (routerManager.actionStatus.value.isBusy) {
+                    routerManager.setActionStatus(isBusy = false, message = null)
+                }
+            }
+        }
+    }.also { activeJob = it }.await()
+
+    /**
+     * Immediately enforces [schedule] against the real router MAC filter based on the current clock.
+     */
+    suspend fun applyScheduleNow(schedule: DeviceSchedule): RouterCommandResult {
+        val shouldBlock = DeviceScheduleEvaluator.shouldBeBlockedNow(schedule)
+        val normMac = RouterSecurityHelper.normalizeMac(schedule.macAddress)
+        return if (shouldBlock) {
+            val res = blockDeviceMac(normMac)
+            if (res is RouterCommandResult.Success) {
+                routerManager.recordScheduleExecution(schedule.id, "BLOCK", res.message)
+            }
+            res
+        } else {
+            val res = unblockDeviceMac(normMac)
+            if (res is RouterCommandResult.Success) {
+                routerManager.recordScheduleExecution(schedule.id, "UNBLOCK", res.message)
+            }
+            res
+        }
+    }
+
+    /**
+     * Periodically evaluates enabled hourly device schedules while the session is authenticated.
+     * Auto-blocks devices entering their block window and auto-unblocks devices ONLY if this schedule blocked them.
+     */
+    private fun startScheduleLoop() {
+        scheduleLoopJob?.cancel()
+        scheduleLoopJob = engineScope.launch {
+            while (true) {
+                delay(30_000L)
+                if (routerManager.authState.value !is RouterAuthState.Authenticated) continue
+                if (commandMutex.isLocked || routerManager.actionStatus.value.isBusy) continue
+                val schedules = routerManager.deviceSchedules.value.filter { it.enabled }
+                if (schedules.isEmpty()) continue
+                val macState = routerManager.macFilterState.value
+                if (!macState.pageFound || macState.isStale) continue
+
+                val nowMs = System.currentTimeMillis()
+                val nowCal = java.util.Calendar.getInstance()
+                for (schedule in schedules) {
+                    val lastTry = lastScheduleAttemptMs[schedule.id] ?: 0L
+                    if (nowMs - lastTry < 90_000L) continue
+                    val shouldBlock = DeviceScheduleEvaluator.shouldBeBlockedNow(schedule, nowCal)
+                    val currentlyBlocked = macState.isMacBlocked(schedule.macAddress)
+
+                    if (shouldBlock && !currentlyBlocked) {
+                        lastScheduleAttemptMs[schedule.id] = nowMs
+                        routerManager.logMessage("جدولة تلقائية: حظر ${schedule.deviceName} (${schedule.macAddress})")
+                        val res = blockDeviceMac(schedule.macAddress)
+                        if (res is RouterCommandResult.Success) {
+                            routerManager.recordScheduleExecution(schedule.id, "BLOCK", res.message)
+                        }
+                        break // execute one transition per tick to keep router responsive
+                    } else if (!shouldBlock && currentlyBlocked && schedule.lastAction == "BLOCK") {
+                        lastScheduleAttemptMs[schedule.id] = nowMs
+                        routerManager.logMessage("جدولة تلقائية: فتح ${schedule.deviceName} (${schedule.macAddress})")
+                        val res = unblockDeviceMac(schedule.macAddress)
+                        if (res is RouterCommandResult.Success) {
+                            routerManager.recordScheduleExecution(schedule.id, "UNBLOCK", res.message)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
     fun logout(clearSavedCreds: Boolean) {
         activeJob?.cancel()
         activeJob = null
+        scheduleLoopJob?.cancel()
+        scheduleLoopJob = null
         discoveredRoutes = emptyList()
         knownMissingPaths.clear()
         workingTargetPaths.clear()
@@ -1967,6 +2115,8 @@ class HuaweiSessionEngine(
     fun dispose() {
         activeJob?.cancel()
         activeJob = null
+        scheduleLoopJob?.cancel()
+        scheduleLoopJob = null
         engineScope.cancel()
         _pendingSslPrompt.value?.handler?.cancel()
         _pendingSslPrompt.value = null

@@ -846,8 +846,19 @@ object HuaweiJsScripts {
                     var strictWan = findPairValue(['external ip', 'wan ip']);
                     wanIp = isValidPublicWanIp(strictWan) ? strictWan : null;
                 }
-                var wanStatus = findPairValue(['wan status', 'connection status', 'ipv4 status', 'link status']);
-                var dslStatus = findPairValue(['dsl status', 'line status', 'modulation', 'xdsl', 'synchronization', 'dsl mode', 'line state', 'standard']);
+                function isValidStatusText(v) {
+                    if (!v) return false;
+                    var s = String(v).trim();
+                    if (!s || s.length > 48 || /^\d+$/.test(s)) return false;
+                    var l = s.toLowerCase();
+                    if (l === 'sta' || l === 'null' || l === '-' || l === '--') return false;
+                    if (l.indexOf('index') >= 0 || l.indexOf('sta ') >= 0 || l.indexOf('bssid') >= 0 || l.indexOf('rssi') >= 0 || l.indexOf('mac') >= 0 || l.indexOf('ssid') >= 0 || l.indexOf('channel') >= 0) return false;
+                    return true;
+                }
+                var wanStatus = findPairValue(['wan status', 'connection status', 'ipv4 status', 'link status'], ['sta', 'index', 'wlan', 'wifi']);
+                if (!isValidStatusText(wanStatus)) wanStatus = null;
+                var dslStatus = findPairValue(['dsl synchronization status', 'dsl status', 'line status', 'line state', 'synchronization', 'modulation', 'dsl mode', 'line standard', 'xdsl'], ['sta', 'index', 'wlan', 'wifi']);
+                if (!isValidStatusText(dslStatus)) dslStatus = null;
                 var downRate = null;
                 var upRate = null;
                 var maxDown = null;
@@ -914,7 +925,10 @@ object HuaweiJsScripts {
                 if (!attDown) attDown = normDbJs(findPairValue(['downstream line attenuation', 'downstream attenuation', 'line attenuation(db)', 'line attenuation', 'attenuation'], ['upstream', 'uplink']), false);
                 if (!attUp) attUp = normDbJs(findPairValue(['upstream line attenuation', 'upstream attenuation'], ['downstream', 'downlink']), false);
                 if (!uptime) uptime = findPairValue(['dsl up time']);
-                if (!dslStatus) dslStatus = findPairValue(['dsl synchronization status', 'line standard', 'dsl status', 'line status', 'modulation']);
+                if (!dslStatus) {
+                    var dslCand = findPairValue(['dsl synchronization status', 'connection status', 'line standard', 'dsl status', 'line status', 'modulation'], ['sta', 'index', 'wlan', 'wifi']);
+                    if (isValidStatusText(dslCand)) dslStatus = dslCand;
+                }
                 // Fallback: scan tables for a real non-LAN WAN IPv4 if still missing on waninfo_tedata.asp
                 if (!wanIp && urlLow.indexOf('wan') >= 0) {
                     var anyIpRx = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g;
@@ -952,7 +966,10 @@ object HuaweiJsScripts {
                             var ds = dslList[dl2];
                             if (Array.isArray(ds) && ds[0]) ds = ds[0];
                             if (!ds || typeof ds !== 'object') continue;
-                            if (!dslStatus) dslStatus = unescapeJsStr(ds.Status || ds.LinkStatus || ds.ModulationType);
+                            if (!dslStatus) {
+                                var dsSt = unescapeJsStr(ds.Status || ds.LinkStatus || ds.ModulationType);
+                                if (isValidStatusText(dsSt)) dslStatus = dsSt;
+                            }
                             if (!downRate && ds.DownstreamCurrRate) downRate = String(ds.DownstreamCurrRate) + ' kbps';
                             if (!upRate && ds.UpstreamCurrRate) upRate = String(ds.UpstreamCurrRate) + ' kbps';
                             if (!maxDown && ds.DownstreamMaxRate) maxDown = String(ds.DownstreamMaxRate) + ' kbps';
@@ -1117,12 +1134,82 @@ object HuaweiJsScripts {
                     }
                 }
 
-                // Wi-Fi extraction from inputs, JS globals, checkboxes, and tables
+                // Wi-Fi extraction from inputs, JS globals, label-aware checkboxes, and tables (STRICT per-band separation!)
                 var wifi24 = null, wifi5 = null;
-                var wifiEnabled = null, wifiHidden = null, wifi24Hidden = null, wifi5Hidden = null;
-                var wifiChannel = null, wifiSecurity = null;
+                var wifiEnabled = null, wifi24Enabled = null, wifi5Enabled = null;
+                var wifiHidden = null, wifi24Hidden = null, wifi5Hidden = null;
+                var wifiChannel = null, wifi24Channel = null, wifi5Channel = null;
+                var wifiSecurity = null, wifi24Security = null, wifi5Security = null;
+                var wifiDiag = [];
                 var is5gPage = urlLow.indexOf('?5g') >= 0 || urlLow.indexOf('wlan5') >= 0;
                 var is24Page = urlLow.indexOf('?2g') >= 0 || urlLow.indexOf('wlan2') >= 0;
+                var isWifiPage = urlLow.indexOf('wlan') >= 0 || urlLow.indexOf('wifi') >= 0;
+
+                function pushWifiDiag(entry) {
+                    if (wifiDiag.length < 10 && entry) {
+                        wifiDiag.push(String(entry).substring(0, 96));
+                    }
+                }
+                function getCheckboxLabelText(docRef, cbEl) {
+                    var txt = '';
+                    try {
+                        if (cbEl.id) {
+                            var lbl = docRef.querySelector('label[for="' + cbEl.id + '"]');
+                            if (lbl) txt += ' ' + (lbl.textContent || '');
+                        }
+                        var row = cbEl.closest ? cbEl.closest('tr') : null;
+                        if (row) {
+                            var firstCell = row.querySelector('td, th');
+                            if (firstCell && firstCell !== cbEl.parentElement) {
+                                txt += ' ' + (firstCell.textContent || '');
+                            }
+                            if (!txt.trim()) txt += ' ' + (row.textContent || '');
+                        } else if (cbEl.parentElement) {
+                            txt += ' ' + (cbEl.parentElement.textContent || '');
+                        }
+                    } catch (_) {}
+                    return txt.replace(/\s+/g, ' ').trim();
+                }
+                function interpretVisibilityCheckbox(keyLow, labelLow, isChecked) {
+                    var hasHideLabel = /hide|hidden|إخفاء|مخف/.test(labelLow);
+                    var hasBroadcastLabel = /broadcast|advertis|enable ssid|بث|إظهار|show/.test(labelLow);
+                    if (hasHideLabel && !hasBroadcastLabel) return { hidden: !!isChecked, basis: 'label_hide' };
+                    if (hasBroadcastLabel) return { hidden: !isChecked, basis: 'label_broadcast' };
+                    if (/hidebroadcast|hidessid|hiden|hidden/.test(keyLow)) return { hidden: !!isChecked, basis: 'id_hide' };
+                    if (/broadcast|advertis/.test(keyLow)) return { hidden: !isChecked, basis: 'id_broadcast' };
+                    // Huawei DN8245V-56 WlanBasic.asp maps #wlHide directly to TR-069 SSIDAdvertisementEnabled (1=visible, 0=hidden)
+                    if (keyLow.indexOf('wlhide') >= 0) return { hidden: !isChecked, basis: 'huawei_wlhide_adv' };
+                    if (keyLow.indexOf('hide') >= 0) return { hidden: !!isChecked, basis: 'id_hide_fallback' };
+                    return null;
+                }
+                // Pre-scan checkbox label context for #wlHide so JS object parsing knows its exact firmware polarity
+                var wlHideObjPolarity = 'adv'; // default for Huawei TR-069 DN8245V-56: wlHide=1 visible, 0 hidden
+                for (var diCb = 0; diCb < docs.length; diCb++) {
+                    var dCb = docs[diCb];
+                    var cbsAll = dCb.querySelectorAll('input[type="checkbox"]');
+                    for (var ci0 = 0; ci0 < cbsAll.length; ci0++) {
+                        var el0 = cbsAll[ci0];
+                        var k0 = ((el0.id || '') + ' ' + (el0.name || '')).toLowerCase();
+                        var lbl0 = getCheckboxLabelText(dCb, el0).toLowerCase();
+                        if (k0.indexOf('wlhide') >= 0 || k0.indexOf('hide') >= 0 || k0.indexOf('broadcast') >= 0 || k0.indexOf('advertis') >= 0 || /بث|إخفاء|broadcast|hide/.test(lbl0)) {
+                            var res0 = interpretVisibilityCheckbox(k0, lbl0, !!el0.checked);
+                            if (k0.indexOf('wlhide') >= 0 && res0 && res0.basis === 'label_hide') {
+                                wlHideObjPolarity = 'hide';
+                            }
+                            if (res0) {
+                                pushWifiDiag('cb:' + (el0.id || el0.name || '?') + '=' + el0.checked + '[' + res0.basis + '->h=' + res0.hidden + '] lbl=' + lbl0.substring(0, 28));
+                                if (wifiHidden === null) wifiHidden = res0.hidden;
+                                if (is5gPage && wifi5Hidden === null) wifi5Hidden = res0.hidden;
+                                if (is24Page && wifi24Hidden === null) wifi24Hidden = res0.hidden;
+                            }
+                        }
+                        if (wifiEnabled === null && (k0.indexOf('enablessid') >= 0 || k0.indexOf('wl_enable') >= 0 || k0.indexOf('wlenbl') >= 0 || k0.trim() === 'enable')) {
+                            wifiEnabled = !!el0.checked;
+                            if (is5gPage) wifi5Enabled = !!el0.checked;
+                            else if (is24Page) wifi24Enabled = !!el0.checked;
+                        }
+                    }
+                }
 
                 for (var k = 0; k < inputs.length; k++) {
                     var item = inputs[k];
@@ -1149,29 +1236,64 @@ object HuaweiJsScripts {
                             var sName = unescapeJsStr(wl.ssid || wl.SSID || wl.Name);
                             if (!sName || sName.indexOf('InternetGateway') === 0) continue;
                             var bandStr = String(wl.band || wl.X_HW_Band || wl.Frequency || wl.domain || '').toLowerCase();
-                            var is5 = bandStr.indexOf('5') >= 0 || bandStr.indexOf('wlan5') >= 0 || bandStr.indexOf('wlanconfiguration.5') >= 0;
+                            var rawCh = wl.channel != null ? String(wl.channel) : (wl.Channel != null ? String(wl.Channel) : null);
+                            var chNum = rawCh ? parseInt(rawCh, 10) : NaN;
+                            var is5 = bandStr.indexOf('5') >= 0 || bandStr.indexOf('wlan5') >= 0 || bandStr.indexOf('wlanconfiguration.5') >= 0 || (!isNaN(chNum) && chNum >= 36);
                             if (is5 && !wifi5) {
                                 wifi5 = sName;
                             } else if (!is5 && !wifi24) {
                                 wifi24 = sName;
                             }
-                            if (wifiEnabled === null && (wl.enable != null || wl.Enable != null)) {
+                            if (wl.enable != null || wl.Enable != null) {
                                 var ev = wl.enable != null ? wl.enable : wl.Enable;
-                                wifiEnabled = (ev === 1 || ev === '1' || ev === true);
+                                var enBool = (ev === 1 || ev === '1' || ev === true);
+                                if (is5 && wifi5Enabled === null) wifi5Enabled = enBool;
+                                else if (!is5 && wifi24Enabled === null) wifi24Enabled = enBool;
+                                if (wifiEnabled === null) wifiEnabled = enBool;
                             }
-                            var objHidden = null;
-                            if (wl.wlHide != null) objHidden = (wl.wlHide === 1 || wl.wlHide === '1' || wl.wlHide === true);
-                            else if (wl.HideBroadcast != null) objHidden = (wl.HideBroadcast === 1 || wl.HideBroadcast === '1' || wl.HideBroadcast === true);
-                            else if (wl.HideSSID != null) objHidden = (wl.HideSSID === 1 || wl.HideSSID === '1' || wl.HideSSID === true);
-                            else if (wl.SSIDAdvertisementEnabled != null) objHidden = (wl.SSIDAdvertisementEnabled === 0 || wl.SSIDAdvertisementEnabled === '0' || wl.SSIDAdvertisementEnabled === false);
-                            else if (wl.broadcast != null) objHidden = (wl.broadcast === 0 || wl.broadcast === '0' || wl.broadcast === false);
+                            var objHidden = null, objBasis = '';
+                            if (wl.SSIDAdvertisementEnabled != null) {
+                                objHidden = (wl.SSIDAdvertisementEnabled === 0 || wl.SSIDAdvertisementEnabled === '0' || wl.SSIDAdvertisementEnabled === false);
+                                objBasis = 'SSIDAdv=' + wl.SSIDAdvertisementEnabled;
+                            } else if (wl.broadcast != null) {
+                                objHidden = (wl.broadcast === 0 || wl.broadcast === '0' || wl.broadcast === false);
+                                objBasis = 'broadcast=' + wl.broadcast;
+                            } else if (wl.HideBroadcast != null) {
+                                objHidden = (wl.HideBroadcast === 1 || wl.HideBroadcast === '1' || wl.HideBroadcast === true);
+                                objBasis = 'HideBroadcast=' + wl.HideBroadcast;
+                            } else if (wl.HideSSID != null) {
+                                objHidden = (wl.HideSSID === 1 || wl.HideSSID === '1' || wl.HideSSID === true);
+                                objBasis = 'HideSSID=' + wl.HideSSID;
+                            } else if (wl.wlHide != null) {
+                                var wh = (wl.wlHide === 1 || wl.wlHide === '1' || wl.wlHide === true);
+                                objHidden = (wlHideObjPolarity === 'hide') ? wh : !wh;
+                                objBasis = 'wlHide=' + wl.wlHide + '(' + wlHideObjPolarity + ')';
+                            }
+                            if (isWifiPage) {
+                                var keyPreview = [];
+                                for (var pk in wl) {
+                                    if (Object.prototype.hasOwnProperty.call(wl, pk) && /hide|adv|broad|enab|chan|band|beacon|sec/i.test(pk)) {
+                                        keyPreview.push(pk + ':' + String(wl[pk]));
+                                    }
+                                }
+                                pushWifiDiag((is5 ? '5G' : '24G') + ' obj[' + (objBasis || 'noHideField') + '] ' + keyPreview.slice(0, 5).join(','));
+                            }
                             if (objHidden !== null) {
                                 if (is5 && wifi5Hidden === null) wifi5Hidden = objHidden;
                                 else if (!is5 && wifi24Hidden === null) wifi24Hidden = objHidden;
-                                if (wifiHidden === null) wifiHidden = objHidden;
+                                if (wifiHidden === null && (is5gPage || is24Page)) wifiHidden = objHidden;
                             }
-                            if (!wifiChannel && (wl.channel || wl.Channel)) wifiChannel = String(wl.channel || wl.Channel);
-                            if (!wifiSecurity && (wl.BeaconType || wl.WPAEncryptionModes)) wifiSecurity = String(wl.BeaconType || wl.WPAEncryptionModes);
+                            if (rawCh && rawCh !== '0') {
+                                if (is5 && !wifi5Channel) wifi5Channel = rawCh;
+                                else if (!is5 && !wifi24Channel) wifi24Channel = rawCh;
+                                if (!wifiChannel && (is5gPage || is24Page)) wifiChannel = rawCh;
+                            }
+                            var rawSec = (wl.BeaconType || wl.WPAEncryptionModes) ? String(wl.BeaconType || wl.WPAEncryptionModes) : null;
+                            if (rawSec) {
+                                if (is5 && !wifi5Security) wifi5Security = rawSec;
+                                else if (!is5 && !wifi24Security) wifi24Security = rawSec;
+                                if (!wifiSecurity && (is5gPage || is24Page)) wifiSecurity = rawSec;
+                            }
                         }
                     }
                 }
@@ -1181,37 +1303,59 @@ object HuaweiJsScripts {
                         if (is5gPage) wifi5 = ssidPair; else wifi24 = ssidPair;
                     }
                 }
-                for (var ci2 = 0; ci2 < checkboxes.length; ci2++) {
-                    var cItem = checkboxes[ci2];
-                    var cKey = (cItem.id + ' ' + cItem.name).toLowerCase();
-                    if (wifiEnabled === null && (cKey.indexOf('enablessid') >= 0 || cKey.indexOf('wl_enable') >= 0 || cKey.indexOf('wlenbl') >= 0 || cKey === 'enable')) {
-                        wifiEnabled = cItem.checked;
-                    }
-                    // CRITICAL: Check 'hide' BEFORE 'broadcast' so #wlHideBroadcast / #HideBroadcast is NEVER inverted!
-                    if (wifiHidden === null && (cKey.indexOf('hide') >= 0 || cKey.indexOf('broadcast') >= 0 || cKey.indexOf('advertisement') >= 0)) {
-                        wifiHidden = (cKey.indexOf('hide') >= 0) ? cItem.checked : !cItem.checked;
-                    }
-                }
-                // Check HTML table rows for visibility wording (handles wlaninfo.asp status rows)
+                // Check HTML table rows for visibility wording (handles wlaninfo.asp & Arabic/English labels)
                 var hideVal = findPairValue(['hide broadcast', 'hide ssid', 'hidden ssid', 'إخفاء الشبكة']);
-                if (wifiHidden === null && hideVal) {
+                if (hideVal) {
                     var hv = hideVal.toLowerCase().trim();
-                    if (hv === '1' || hv === 'yes' || hv === 'on' || hv === 'true' || hv === 'enabled' || hv === 'enable' || hv === 'hidden' || hv === 'مخفية' || hv === 'مخفي') wifiHidden = true;
-                    else if (hv === '0' || hv === 'no' || hv === 'off' || hv === 'false' || hv === 'disabled' || hv === 'disable' || hv === 'visible' || hv === 'ظاهرة') wifiHidden = false;
+                    var hFromHide = null;
+                    if (hv === '1' || hv === 'yes' || hv === 'on' || hv === 'true' || hv === 'enabled' || hv === 'enable' || hv === 'hidden' || hv === 'مخفية' || hv === 'مخفي' || hv === 'مفعل') hFromHide = true;
+                    else if (hv === '0' || hv === 'no' || hv === 'off' || hv === 'false' || hv === 'disabled' || hv === 'disable' || hv === 'visible' || hv === 'ظاهرة' || hv === 'معطل') hFromHide = false;
+                    if (hFromHide !== null) {
+                        if (is5gPage && wifi5Hidden === null) wifi5Hidden = hFromHide;
+                        if (is24Page && wifi24Hidden === null) wifi24Hidden = hFromHide;
+                        if (wifiHidden === null) wifiHidden = hFromHide;
+                        pushWifiDiag('tbl_hide=' + hv + '->h=' + hFromHide);
+                    }
                 }
-                var bcVal = findPairValue(['ssid advertisement', 'ssid broadcast', 'broadcast ssid', 'enable broadcast']);
-                if (wifiHidden === null && bcVal) {
+                var bcVal = findPairValue(['ssid advertisement', 'ssid broadcast', 'broadcast ssid', 'enable ssid broadcast', 'enable broadcast', 'بث الشبكة اللاسلكية', 'بث الشبكة']);
+                if (bcVal) {
                     var bv = bcVal.toLowerCase().trim();
-                    if (bv === '0' || bv === 'no' || bv === 'off' || bv === 'false' || bv === 'disabled' || bv === 'disable') wifiHidden = true;
-                    else if (bv === '1' || bv === 'yes' || bv === 'on' || bv === 'true' || bv === 'enabled' || bv === 'enable') wifiHidden = false;
+                    var hFromBc = null;
+                    if (bv === '0' || bv === 'no' || bv === 'off' || bv === 'false' || bv === 'disabled' || bv === 'disable' || bv === 'معطل' || bv === 'غير مفعل' || bv === 'مغلق' || bv === 'إيقاف' || bv === 'لا') hFromBc = true;
+                    else if (bv === '1' || bv === 'yes' || bv === 'on' || bv === 'true' || bv === 'enabled' || bv === 'enable' || bv === 'مفعل' || bv === 'نعم') hFromBc = false;
+                    if (hFromBc !== null) {
+                        if (is5gPage && wifi5Hidden === null) wifi5Hidden = hFromBc;
+                        if (is24Page && wifi24Hidden === null) wifi24Hidden = hFromBc;
+                        if (wifiHidden === null) wifiHidden = hFromBc;
+                        pushWifiDiag('tbl_bc=' + bv + '->h=' + hFromBc);
+                    }
                 }
-                if (is5gPage && wifi5Hidden === null && wifiHidden !== null) wifi5Hidden = wifiHidden;
-                if (is24Page && wifi24Hidden === null && wifiHidden !== null) wifi24Hidden = wifiHidden;
                 for (var si = 0; si < selects.length; si++) {
                     var sItem = selects[si];
                     var sKey = (sItem.id + ' ' + sItem.name).toLowerCase();
-                    if (!wifiChannel && sKey.indexOf('channel') >= 0) wifiChannel = sItem.text || sItem.value;
-                    if (!wifiSecurity && (sKey.indexOf('auth') >= 0 || sKey.indexOf('encrypt') >= 0 || sKey.indexOf('beacon') >= 0)) wifiSecurity = sItem.text || sItem.value;
+                    if (sKey.indexOf('channel') >= 0) {
+                        var chVal = sItem.text || sItem.value;
+                        if (is5gPage && !wifi5Channel) wifi5Channel = chVal;
+                        else if (is24Page && !wifi24Channel) wifi24Channel = chVal;
+                        if (!wifiChannel) wifiChannel = chVal;
+                    }
+                    if (sKey.indexOf('auth') >= 0 || sKey.indexOf('encrypt') >= 0 || sKey.indexOf('beacon') >= 0) {
+                        var secVal = sItem.text || sItem.value;
+                        if (is5gPage && !wifi5Security) wifi5Security = secVal;
+                        else if (is24Page && !wifi24Security) wifi24Security = secVal;
+                        if (!wifiSecurity) wifiSecurity = secVal;
+                    }
+                }
+                if (is5gPage) {
+                    if (wifi5Hidden === null && wifiHidden !== null) wifi5Hidden = wifiHidden;
+                    if (wifi5Enabled === null && wifiEnabled !== null) wifi5Enabled = wifiEnabled;
+                    if (!wifi5Channel && wifiChannel) wifi5Channel = wifiChannel;
+                    if (!wifi5Security && wifiSecurity) wifi5Security = wifiSecurity;
+                } else if (is24Page) {
+                    if (wifi24Hidden === null && wifiHidden !== null) wifi24Hidden = wifiHidden;
+                    if (wifi24Enabled === null && wifiEnabled !== null) wifi24Enabled = wifiEnabled;
+                    if (!wifi24Channel && wifiChannel) wifi24Channel = wifiChannel;
+                    if (!wifi24Security && wifiSecurity) wifi24Security = wifiSecurity;
                 }
 
                 var extractedCount = 0;
@@ -1245,11 +1389,18 @@ object HuaweiJsScripts {
                     wifi5Ssid: wifi5,
                     wifiPageBand: is5gPage ? '5GHz' : (is24Page ? '2.4GHz' : ''),
                     wifiEnabled: wifiEnabled,
+                    wifi24Enabled: wifi24Enabled,
+                    wifi5Enabled: wifi5Enabled,
                     wifiHidden: wifiHidden,
                     wifi24Hidden: wifi24Hidden,
                     wifi5Hidden: wifi5Hidden,
                     wifiChannel: wifiChannel,
+                    wifi24Channel: wifi24Channel,
+                    wifi5Channel: wifi5Channel,
                     wifiSecurity: wifiSecurity,
+                    wifi24Security: wifi24Security,
+                    wifi5Security: wifi5Security,
+                    wifiDiag: wifiDiag,
                     docsScanned: docs.length,
                     rowsScanned: tables.length,
                     pairsScanned: pairs.length,
@@ -1332,17 +1483,18 @@ object HuaweiJsScripts {
 
                     var desiredHide = $hideVal;
                     if (desiredHide !== null) {
-                        var hideCb = targetDoc.querySelector('#wlHide, #wlHideBroadcast, #HideBroadcast, input[id*="Hide" i][type="checkbox"], input[name*="hide" i][type="checkbox"]');
+                        var hideCb = targetDoc.querySelector('#wlHide, #wlHideBroadcast, #HideBroadcast, #wlBroadcast, input[id*="Hide" i][type="checkbox"], input[name*="hide" i][type="checkbox"], input[id*="Broadcast" i][type="checkbox"], input[id*="Advertisement" i][type="checkbox"]');
                         if (hideCb) {
-                            if (hideCb.checked !== desiredHide) {
+                            var rowEl = hideCb.closest ? hideCb.closest('tr') : hideCb.parentElement;
+                            var lblTxt = (rowEl ? (rowEl.textContent || '') : '').toLowerCase();
+                            var cbKey = ((hideCb.id || '') + ' ' + (hideCb.name || '')).toLowerCase();
+                            var isBroadcastCheckbox = /broadcast|advertis|enable ssid|بث|إظهار|show/.test(lblTxt) ||
+                                (/broadcast|advertis/.test(cbKey) && !/hide/.test(cbKey)) ||
+                                (cbKey.indexOf('wlhide') >= 0 && !/hide|hidden|إخفاء|مخف/.test(lblTxt));
+                            var targetChecked = isBroadcastCheckbox ? !desiredHide : desiredHide;
+                            if (hideCb.checked !== targetChecked) {
                                 hideCb.click();
-                                changed.push('hidden');
-                            }
-                        } else {
-                            var bcCb = targetDoc.querySelector('#wlBroadcast, input[id*="Broadcast" i][type="checkbox"], input[id*="Advertisement" i][type="checkbox"]');
-                            if (bcCb && bcCb.checked !== !desiredHide) {
-                                bcCb.click();
-                                changed.push('broadcast');
+                                changed.push(isBroadcastCheckbox ? 'broadcast' : 'hidden');
                             }
                         }
                     }

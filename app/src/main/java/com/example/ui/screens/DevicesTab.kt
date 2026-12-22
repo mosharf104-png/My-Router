@@ -48,6 +48,7 @@ fun DevicesTab(
     val coroutineScope = rememberCoroutineScope()
 
     var deviceToConfirm by remember { mutableStateOf<Pair<ConnectedDevice, Boolean>?>(null) } // device to isBlocked
+    var deviceToSchedule by remember { mutableStateOf<ConnectedDevice?>(null) }
     var showOnlineOnly by remember { mutableStateOf(true) }
 
     val onlineDevices = remember(devices) { devices.filter { it.isActive } }
@@ -203,7 +204,8 @@ fun DevicesTab(
                             clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
                             Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
                         },
-                        onToggleBlock = { deviceToConfirm = device to isBlocked }
+                        onToggleBlock = { deviceToConfirm = device to isBlocked },
+                        onSchedule = { deviceToSchedule = device }
                     )
                 }
             }
@@ -265,6 +267,26 @@ fun DevicesTab(
             }
         )
     }
+    deviceToSchedule?.let { targetDev ->
+        val existingSchedule = routerManager.deviceSchedules.collectAsState().value.firstOrNull {
+            RouterSecurityHelper.normalizeMac(it.macAddress) == RouterSecurityHelper.normalizeMac(targetDev.macAddress)
+        }
+        DeviceScheduleDialog(
+            initial = existingSchedule,
+            preselectedDevice = targetDev,
+            devices = devices,
+            onDismiss = { deviceToSchedule = null },
+            onSave = { saved ->
+                routerManager.upsertDeviceSchedule(saved)
+                deviceToSchedule = null
+                Toast.makeText(
+                    context,
+                    "تم حفظ موعد ${saved.deviceName}: ${com.example.router.DeviceScheduleEvaluator.windowDescriptionAr(saved)}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        )
+    }
 }
 
 @Composable
@@ -274,7 +296,8 @@ private fun DeviceCard(
     isPending: Boolean,
     globalCommandBusy: Boolean,
     onCopy: (String, String) -> Unit,
-    onToggleBlock: () -> Unit
+    onToggleBlock: () -> Unit,
+    onSchedule: () -> Unit
 ) {
     val badgeColor = when (device.connectionType) {
         "5GHz" -> Band5Color
@@ -349,12 +372,20 @@ private fun DeviceCard(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                TextButton(
+                    onClick = onSchedule,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("device_schedule_${device.macAddress}")
+                ) {
+                    Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("موعد")
+                }
                 TextButton(onClick = { onCopy(device.macAddress, "عنوان MAC") }, modifier = Modifier.heightIn(min = 48.dp)) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("نسخ MAC")
+                    Text("نسخ")
                 }
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(4.dp))
                 // Single Block / Unblock action matching live router MAC filter rules; spinner strictly on this row!
                 FilledTonalButton(
                     onClick = onToggleBlock,

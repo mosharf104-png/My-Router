@@ -196,16 +196,32 @@ object RouterSecurityHelper {
     }
 
     /**
+     * Rejects non-status table header noise (e.g. "STA Index") mistakenly captured as DSL/WAN status.
+     */
+    fun isValidStatusLabel(raw: String?): Boolean {
+        val clean = raw?.trim() ?: return false
+        if (clean.isEmpty() || clean.length > 48) return false
+        val low = clean.lowercase()
+        val forbidden = listOf("index", "sta ", "sta\t", "bssid", "rssi", "mac", "ssid", "channel", "action", "delete")
+        if (forbidden.any { low.contains(it) }) return false
+        if (low == "sta" || low == "null" || low == "-" || low == "--") return false
+        if (clean.all { it.isDigit() }) return false
+        return true
+    }
+
+    /**
      * Evaluates DSL SNR Margin (Downstream) in dB into a clear Arabic health label.
+     * Matches the standard VDSL2 reference scale shown in DashboardTab:
+     * >= 15 dB: ممتاز | 10..15 dB: جيد ومستقر | 6..10 dB: طبيعي / مقبول | < 6 dB: سيئ (قد يقطع)
      */
     fun evaluateSnrHealth(snrDownRaw: String?): String {
         val number = normalizeDbMetric(snrDownRaw)?.toDoubleOrNull()
             ?: return "بانتظار القراءة"
         return when {
-            number >= 12.0 -> "ممتاز"
-            number >= 7.0 -> "جيد ومستقر"
-            number >= 5.0 -> "مقبول"
-            else -> "ضعيف (قد يقطع)"
+            number >= 15.0 -> "ممتاز"
+            number >= 10.0 -> "جيد ومستقر"
+            number >= 6.0 -> "طبيعي / مقبول"
+            else -> "سيئ (قد يقطع)"
         }
     }
 }

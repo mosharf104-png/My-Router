@@ -66,10 +66,10 @@ class RouterSecurityUnitTest {
 
     @Test
     fun snrHealthEvaluation_classifiesExpectedRanges() {
-        assertEquals("ممتاز", RouterSecurityHelper.evaluateSnrHealth("14.5 dB"))
-        assertEquals("جيد ومستقر", RouterSecurityHelper.evaluateSnrHealth("9.2 dB"))
-        assertEquals("مقبول", RouterSecurityHelper.evaluateSnrHealth("6.0"))
-        assertEquals("ضعيف (قد يقطع)", RouterSecurityHelper.evaluateSnrHealth("3.5 dB"))
+        assertEquals("ممتاز", RouterSecurityHelper.evaluateSnrHealth("16.1 dB"))
+        assertEquals("جيد ومستقر", RouterSecurityHelper.evaluateSnrHealth("11.0 dB"))
+        assertEquals("طبيعي / مقبول", RouterSecurityHelper.evaluateSnrHealth("6.0"))
+        assertEquals("سيئ (قد يقطع)", RouterSecurityHelper.evaluateSnrHealth("3.5 dB"))
         assertEquals("بانتظار القراءة", RouterSecurityHelper.evaluateSnrHealth(null))
     }
 }

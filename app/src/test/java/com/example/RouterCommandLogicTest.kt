@@ -421,8 +421,10 @@ class RouterCommandLogicTest {
         assertEquals("12", RouterSecurityHelper.normalizeDbMetric("12.0 dB"))
         assertEquals("9", RouterSecurityHelper.normalizeDbMetric("9"))
         assertNull(RouterSecurityHelper.normalizeDbMetric("--"))
-        assertEquals("ممتاز", RouterSecurityHelper.evaluateSnrHealth("145"))
-        assertEquals("جيد ومستقر", RouterSecurityHelper.evaluateSnrHealth("9.5 dB"))
+        assertEquals("ممتاز", RouterSecurityHelper.evaluateSnrHealth("161"))
+        assertEquals("جيد ومستقر", RouterSecurityHelper.evaluateSnrHealth("11.0 dB"))
+        assertEquals("طبيعي / مقبول", RouterSecurityHelper.evaluateSnrHealth("8.5 dB"))
+        assertEquals("سيئ (قد يقطع)", RouterSecurityHelper.evaluateSnrHealth("4.9 dB"))
     }
 
     @Test
@@ -596,5 +598,121 @@ class RouterCommandLogicTest {
         } finally {
             manager.dispose()
         }
+    }
+    @Test
+    fun `isValidStatusLabel rejects STA Index noise and accepts real DSL status`() {
+        assertFalse(RouterSecurityHelper.isValidStatusLabel("STA Index"))
+        assertFalse(RouterSecurityHelper.isValidStatusLabel("bssid"))
+        assertFalse(RouterSecurityHelper.isValidStatusLabel("123"))
+        assertFalse(RouterSecurityHelper.isValidStatusLabel("--"))
+        assertTrue(RouterSecurityHelper.isValidStatusLabel("Up"))
+        assertTrue(RouterSecurityHelper.isValidStatusLabel("Showtime"))
+        assertTrue(RouterSecurityHelper.isValidStatusLabel("G.993.2_Annex_B"))
+    }
+
+    @Test
+    fun `per-band Wi-Fi merging prevents 24GHz channel and hidden flags from bleeding onto 5GHz`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = RouterManager(context)
+        try {
+            val mixedWlanInfo = JSONObject()
+                .put("wifi24Ssid", "Mo")
+                .put("wifi5Ssid", "S")
+                .put("wifiPageBand", "")
+                .put("wifiChannel", "7")
+                .put("wifiSecurity", "WPAand11i")
+                .put("wifiHidden", false)
+                .put("wifi24Channel", "7")
+                .put("wifi24Hidden", true)
+                .put("wifi24Security", "WPAand11i")
+                .toString()
+            manager.applyExtractedRouterJson(mixedWlanInfo)
+            val b24 = manager.liveWifiBands.value.first { it.bandLabel == "2.4GHz" }
+            val b5 = manager.liveWifiBands.value.first { it.bandLabel == "5GHz" }
+            assertEquals("7", b24.channel)
+            assertEquals(true, b24.hidden)
+            assertNull("5GHz must NOT inherit 2.4GHz channel 7", b5.channel)
+            assertNull("5GHz must NOT inherit 2.4GHz scalar hidden=false", b5.hidden)
+
+            // Reject invalid 2.4GHz channel even if passed directly as wifi5Channel
+            val bad5gCh = JSONObject()
+                .put("wifi5Ssid", "S")
+                .put("wifiPageBand", "5GHz")
+                .put("wifi5Channel", "7")
+                .put("wifi5Hidden", true)
+                .toString()
+            manager.applyExtractedRouterJson(bad5gCh)
+            val b5After = manager.liveWifiBands.value.first { it.bandLabel == "5GHz" }
+            assertNull(b5After.channel)
+            assertEquals(true, b5After.hidden)
+        } finally {
+            manager.dispose()
+        }
+    }
+
+    @Test
+    fun `parseGenericMetricsToJson interprets wlHide using row label text accurately`() {
+        val broadcastUncheckedHtml = """
+            <table>
+              <tr><td>Enable SSID Broadcast:</td><td><input type="checkbox" id="wlHide" name="wlHide" /></td></tr>
+            </table>
+        """.trimIndent()
+        val res1 = HuaweiResponseParser.parseGenericMetricsToJson("/html/amp/wlanbasic/WlanBasic.asp?2G", broadcastUncheckedHtml)
+        assertEquals(true, res1?.getBoolean("wifi24Hidden"))
+
+        val broadcastCheckedHtml = """
+            <table>
+              <tr><td>Broadcast SSID:</td><td><input type="checkbox" id="wlHide" name="wlHide" checked="checked" /></td></tr>
+            </table>
+        """.trimIndent()
+        val res2 = HuaweiResponseParser.parseGenericMetricsToJson("/html/amp/wlanbasic/WlanBasic.asp?5G", broadcastCheckedHtml)
+        assertEquals(false, res2?.getBoolean("wifi5Hidden"))
+    }
+
+    @Test
+    fun `DeviceScheduleEvaluator handles daytime overnight windows and store persists schedules`() {
+        val overnight = com.example.router.DeviceSchedule(
+            id = "sched-1",
+            deviceName = "Kids Tablet",
+            macAddress = "aa-bb-cc-dd-ee-01",
+            blockHour = 23,
+            blockMinute = 0,
+            unblockHour = 7,
+            unblockMinute = 0,
+            daysOfWeek = com.example.router.DeviceSchedule.ALL_DAYS,
+            enabled = true
+        )
+        val cal2330 = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 23)
+            set(java.util.Calendar.MINUTE, 30)
+        }
+        val cal0615 = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 6)
+            set(java.util.Calendar.MINUTE, 15)
+        }
+        val cal1200 = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 12)
+            set(java.util.Calendar.MINUTE, 0)
+        }
+        assertTrue(com.example.router.DeviceScheduleEvaluator.shouldBeBlockedNow(overnight, cal2330))
+        assertTrue(com.example.router.DeviceScheduleEvaluator.shouldBeBlockedNow(overnight, cal0615))
+        assertFalse(com.example.router.DeviceScheduleEvaluator.shouldBeBlockedNow(overnight, cal1200))
+
+        val daytime = overnight.copy(blockHour = 14, unblockHour = 17)
+        val cal1500 = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 15)
+            set(java.util.Calendar.MINUTE, 0)
+        }
+        assertTrue(com.example.router.DeviceScheduleEvaluator.shouldBeBlockedNow(daytime, cal1500))
+        assertFalse(com.example.router.DeviceScheduleEvaluator.shouldBeBlockedNow(daytime, cal2330))
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = com.example.router.DeviceScheduleStore(context)
+        store.saveAll(listOf(overnight))
+        val loaded = store.loadAll()
+        assertEquals(1, loaded.size)
+        assertEquals("AA:BB:CC:DD:EE:01", loaded.first().macAddress)
+        assertEquals(23, loaded.first().blockHour)
+        assertEquals(7, loaded.first().unblockHour)
     }
 }

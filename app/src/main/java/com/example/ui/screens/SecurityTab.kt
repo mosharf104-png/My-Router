@@ -293,12 +293,10 @@ fun SecurityTab(
             }
         }
 
-        SecurityActionCard(
-            title = "الرقابة الأبوية وجدولة الإنترنت",
-            description = "افتح إعدادات جدولة فصل الإنترنت المتقدمة للراوتر عند الحاجة.",
-            icon = Icons.Default.ChildCare,
-            buttonText = "إدارة الرقابة الأبوية",
-            onClick = { onOpenFallbackPage(RouterPageTarget.PARENTAL_CONTROL) }
+        ParentalControlCard(
+            routerManager = routerManager,
+            sessionEngine = sessionEngine,
+            onOpenFallbackPage = onOpenFallbackPage
         )
 
         SecurityActionCard(
