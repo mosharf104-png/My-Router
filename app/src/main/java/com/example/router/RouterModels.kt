@@ -211,7 +211,18 @@ enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val
     ADMIN_PASSWORD("كلمة مرور المشرف", listOf("account", "modify password", "password", "admin"), listOf("/html/ssmp/accoutcfg/accountadmin.asp", "/html/ssmp/accoutcfg/account.asp")),
     DNS_LAN_DHCP("إعدادات LAN و DHCP و DNS", listOf("dhcp", "lan address", "dns"), listOf("/html/bbsp/dhcpservercfg/dhcp2.asp", "/html/bbsp/lanaddress/lanaddress.asp")),
     PORT_FORWARDING("تحويل المنافذ و DMZ", listOf("port mapping", "port forward", "dmz", "upnp"), listOf("/html/bbsp/portmapping/portmapping.asp", "/html/bbsp/dmz/dmz.asp")),
-    REBOOT("إعادة تشغيل الراوتر", listOf("reset/reset.asp", "reboot.asp"), listOf("/html/ssmp/reset/reset.asp")),
+    REBOOT(
+        "إعادة تشغيل الراوتر",
+        listOf("reset/reset.asp", "reset_tedata.asp", "reboot.asp", "restart.asp"),
+        listOf(
+            "/html/ssmp/reset/reset_tedata.asp",
+            "/html/ssmp/reset/reset.asp",
+            "/html/ssmp/reboot/reboot.asp",
+            "/html/ssmp/reboot/reboot_tedata.asp",
+            "/html/ssmp/maintain/reboot.asp",
+            "/html/ssmp/devicereset/reset.asp"
+        )
+    ),
     BACKUP_RESTORE("النسخ الاحتياطي والاستعادة", listOf("cfgfile", "backup", "restore"), listOf("/html/ssmp/cfgfile/cfgfile.asp"))
 }
 

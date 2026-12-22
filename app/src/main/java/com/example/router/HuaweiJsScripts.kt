@@ -896,15 +896,17 @@ object HuaweiJsScripts {
                     }
                 }
 
-                // 2. Fallback to 2-column label/value pairs for firmware revisions with separate rows per direction
-                if (!downRate) downRate = findPairValue(['downstream actual rate', 'downstream current rate', 'downstream line rate', 'actual data rate(down)', 'line rate (down)', 'downstream rate', 'actual rate(kbps)', 'down rate']);
-                if (!upRate) upRate = findPairValue(['upstream actual rate', 'upstream current rate', 'upstream line rate', 'actual data rate(up)', 'line rate (up)', 'upstream rate', 'up rate']);
-                if (!maxDown) maxDown = findPairValue(['downstream attainable', 'downstream max', 'max attainable', 'attainable rate(kbps)']);
-                if (!maxUp) maxUp = findPairValue(['upstream attainable', 'upstream max']);
-                if (!snrDown) snrDown = normDbJs(findPairValue(['downstream snr', 'downstream noise margin', 'snr margin(db)', 'snr margin', 'noise margin', 'snrm', 's/n', 'margin', 'signal/noise']), false);
-                if (!snrUp) snrUp = normDbJs(findPairValue(['upstream snr', 'upstream noise margin', 'upstream margin']), false);
-                if (!attDown) attDown = normDbJs(findPairValue(['downstream attenuation', 'line attenuation(db)', 'line attenuation', 'attenuation']), false);
-                if (!attUp) attUp = normDbJs(findPairValue(['upstream attenuation']), false);
+                // 2. Fallback to 2-column label/value pairs (includes exact WE Egypt DN8245V-56 labels)
+                if (!downRate) downRate = findPairValue(['downstream line rate', 'downstream actual rate', 'downstream current rate', 'actual data rate(down)', 'line rate (down)', 'downstream rate', 'actual rate(kbps)', 'down rate']);
+                if (!upRate) upRate = findPairValue(['upstream line rate', 'upstream actual rate', 'upstream current rate', 'actual data rate(up)', 'line rate (up)', 'upstream rate', 'up rate']);
+                if (!maxDown) maxDown = findPairValue(['maximum downstream rate', 'downstream attainable', 'downstream max', 'max attainable', 'attainable rate(kbps)']);
+                if (!maxUp) maxUp = findPairValue(['maximum upstream rate', 'upstream attainable', 'upstream max']);
+                if (!snrDown) snrDown = normDbJs(findPairValue(['downstream noise safety coefficient', 'downstream noise margin', 'downstream snr', 'snr margin(db)', 'snr margin', 'noise safety coefficient', 'noise margin', 'snrm', 's/n', 'margin', 'signal/noise']), false);
+                if (!snrUp) snrUp = normDbJs(findPairValue(['upstream noise safety coefficient', 'upstream noise margin', 'upstream snr', 'upstream margin']), false);
+                if (!attDown) attDown = normDbJs(findPairValue(['downstream line attenuation', 'downstream attenuation', 'line attenuation(db)', 'line attenuation', 'attenuation']), false);
+                if (!attUp) attUp = normDbJs(findPairValue(['upstream line attenuation', 'upstream attenuation']), false);
+                if (!uptime) uptime = findPairValue(['dsl up time']);
+                if (!dslStatus) dslStatus = findPairValue(['dsl synchronization status', 'line standard', 'dsl status', 'line status', 'modulation']);
                 // Fallback: scan tables for a real non-LAN WAN IPv4 if still missing on waninfo_tedata.asp
                 if (!wanIp && urlLow.indexOf('wan') >= 0) {
                     var anyIpRx = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g;
@@ -1832,8 +1834,16 @@ object HuaweiJsScripts {
                 for (var wi = 0; wi < wins.length; wi++) {
                     var w = wins[wi], d = w.document;
                     var url = (d.location ? d.location.href : '').toLowerCase();
-                    var isResetPage = url.indexOf('/reset/reset.asp') >= 0 ||
-                        url.indexOf('reboot.asp') >= 0 ||
+                    var bodyLow = (d.body && (d.body.innerText || d.body.textContent) || '').toLowerCase();
+                    if (bodyLow.indexOf('the requested url was not found') >= 0 ||
+                        (bodyLow.indexOf('404') >= 0 && bodyLow.indexOf('not found') >= 0 && bodyLow.length < 350)) {
+                        continue;
+                    }
+                    var isResetPage = url.indexOf('/reset/') >= 0 ||
+                        url.indexOf('reset.asp') >= 0 ||
+                        url.indexOf('reset_tedata') >= 0 ||
+                        url.indexOf('reboot') >= 0 ||
+                        url.indexOf('restart') >= 0 ||
                         d.querySelector('#btnReboot, #RebootButton, #btnRestart, form[action*="ResetBoard" i]') !== null;
                     if (!isResetPage) continue;
 

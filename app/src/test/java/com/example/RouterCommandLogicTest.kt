@@ -260,7 +260,19 @@ class RouterCommandLogicTest {
         val engine = HuaweiSessionEngine(context, manager)
         try {
             val rebootPaths = engine.resolveCandidatePaths(RouterPageTarget.REBOOT)
-            assertEquals(listOf("/html/ssmp/reset/reset.asp"), rebootPaths)
+            assertEquals(
+                listOf(
+                    "/html/ssmp/reset/reset_tedata.asp",
+                    "/html/ssmp/reset/reset.asp",
+                    "/html/ssmp/reboot/reboot.asp",
+                    "/html/ssmp/reboot/reboot_tedata.asp",
+                    "/html/ssmp/maintain/reboot.asp",
+                    "/html/ssmp/devicereset/reset.asp"
+                ),
+                rebootPaths
+            )
+            val forbidden = listOf("factory", "restore", "default", "cfgfile")
+            assertTrue(rebootPaths.none { path -> forbidden.any { path.contains(it, ignoreCase = true) } })
         } finally {
             engine.dispose()
             manager.dispose()
@@ -430,5 +442,37 @@ class RouterCommandLogicTest {
             engine.dispose()
             manager.dispose()
         }
+    }
+
+    @Test
+    fun `parseGenericMetricsToJson parses real WE Egypt dslinfo rows including noise safety coefficient`() {
+        val realWeDslHtml = """
+            <table>
+              <tr><td>DSL synchronization status:</td><td>Up</td></tr>
+              <tr><td>Connection status:</td><td>Showtime</td></tr>
+              <tr><td>Upstream line rate (kbit/s):</td><td>5120</td></tr>
+              <tr><td>Downstream line rate (kbit/s):</td><td>40960</td></tr>
+              <tr><td>Maximum upstream rate (kbit/s):</td><td>10619</td></tr>
+              <tr><td>Maximum downstream rate (kbit/s):</td><td>52892</td></tr>
+              <tr><td>Upstream noise safety coefficient (dB):</td><td>15.8</td></tr>
+              <tr><td>Downstream noise safety coefficient (dB):</td><td>10.8</td></tr>
+              <tr><td>Line standard:</td><td>G.993.2_Annex_B</td></tr>
+              <tr><td>Upstream line attenuation (dB):</td><td>5.9</td></tr>
+              <tr><td>Downstream line attenuation (dB):</td><td>15.6</td></tr>
+              <tr><td>Upstream output power (dBm):</td><td>5.0</td></tr>
+              <tr><td>Downstream output power (dBm):</td><td>14.5</td></tr>
+              <tr><td>DSL up time:</td><td>5 days 3 hours 17 minutes 32 seconds</td></tr>
+            </table>
+        """.trimIndent()
+        val json = HuaweiResponseParser.parseGenericMetricsToJson("/html/ssmp/deviceinfo/dslinfo.asp", realWeDslHtml)
+        assertEquals("40960 kbps", json?.getString("downRate"))
+        assertEquals("5120 kbps", json?.getString("upRate"))
+        assertEquals("52892 kbps", json?.getString("maxDown"))
+        assertEquals("10619 kbps", json?.getString("maxUp"))
+        assertEquals("10.8", json?.getString("snrDown"))
+        assertEquals("15.8", json?.getString("snrUp"))
+        assertEquals("15.6", json?.getString("attDown"))
+        assertEquals("5.9", json?.getString("attUp"))
+        assertEquals("Up", json?.getString("dslStatus"))
     }
 }

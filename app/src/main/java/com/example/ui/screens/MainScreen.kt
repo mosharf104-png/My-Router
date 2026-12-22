@@ -61,7 +61,7 @@ fun MainScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "${selectedTab.label} • v2.6",
+                                text = "${selectedTab.label} • v2.7",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.85f)
                             )

@@ -707,9 +707,11 @@ class HuaweiSessionEngine(
                     val l = p.lowercase()
                     l.contains("dsl") || l.contains("vdsl") || l.contains("wan") ||
                         l.contains("deviceinfo") || l.contains("devinfo") ||
-                        l.contains("userdev") || l.contains("macfilter") || l.contains("reset")
+                        l.contains("userdev") || l.contains("macfilter") ||
+                        l.contains("reset") || l.contains("reboot") || l.contains("restart") ||
+                        l.contains("maintain") || l.contains("ssmp/")
                 }
-                .take(18)
+                .take(30)
             routerManager.logMessage("تم اكتشاف ${discoveredRoutes.size} مسار فعلي داخل قائمة الراوتر")
             if (interesting.isNotEmpty()) {
                 routerManager.logMessage("مسارات الحالة والتحكم المكتشفة: ${interesting.joinToString(", ")}")
@@ -729,7 +731,14 @@ class HuaweiSessionEngine(
                 val low = path.lowercase()
                 when (target) {
                     RouterPageTarget.REBOOT ->
-                        low.endsWith("/reset/reset.asp") || low.endsWith("/reboot.asp")
+                        (low.endsWith("/reset/reset.asp") ||
+                            low.endsWith("/reboot.asp") ||
+                            low.contains("reset_tedata") ||
+                            low.contains("reboot_tedata") ||
+                            low.contains("/reset/") ||
+                            low.contains("/reboot/") ||
+                            low.contains("restart.asp")) &&
+                            !low.contains("factory") && !low.contains("restore") && !low.contains("default") && !low.contains("cfgfile")
                     RouterPageTarget.MAC_FILTER ->
                         low.contains("wlanmacfilter") || low.contains("macfilter")
                     RouterPageTarget.WIFI_5 ->
@@ -1656,7 +1665,13 @@ class HuaweiSessionEngine(
                         routerManager.setRebootProgress(RebootStage.FAILED, "انتهت جلسة الراوتر بسبب الخمول — سجل الدخول مجددًا.")
                         return@withLock handleSessionExpired()
                     }
-                    val err = "لم يُعثر على صفحة إعادة التشغيل الرسمية (reset.asp) أو زر Reboot."
+                    val ssmpRoutes = discoveredRoutes
+                        .map { it.first }
+                        .filter { it.lowercase().contains("ssmp") || it.lowercase().contains("reset") || it.lowercase().contains("reboot") || it.lowercase().contains("maintain") }
+                    if (ssmpRoutes.isNotEmpty()) {
+                        routerManager.logMessage("مسارات النظام (ssmp) المكتشفة في الراوتر: ${ssmpRoutes.joinToString(", ")}")
+                    }
+                    val err = "لم يُعثر على صفحة إعادة التشغيل الفعلية (تمت تجربة ${paths.size} مسار وكلها غير موجودة في هذا السوفت وير)."
                     routerManager.setRebootProgress(RebootStage.FAILED, err)
                     return@withLock failWith(err, RouterPageTarget.REBOOT)
                 }

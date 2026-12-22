@@ -309,11 +309,11 @@ object HuaweiResponseParser {
                     upRate == null && n != null && lbl.contains("upstream") && lbl.contains("rate") && !lbl.contains("max") && !lbl.contains("attain") -> upRate = n
                     maxDown == null && n != null && lbl.contains("downstream") && (lbl.contains("max") || lbl.contains("attain")) -> maxDown = n
                     maxUp == null && n != null && lbl.contains("upstream") && (lbl.contains("max") || lbl.contains("attain")) -> maxUp = n
-                    snrDown == null && n != null && lbl.contains("downstream") && (lbl.contains("snr") || lbl.contains("noise")) -> snrDown = RouterSecurityHelper.normalizeDbMetric(v)
-                    snrUp == null && n != null && lbl.contains("upstream") && (lbl.contains("snr") || lbl.contains("noise")) -> snrUp = RouterSecurityHelper.normalizeDbMetric(v)
+                    snrDown == null && n != null && lbl.contains("downstream") && (lbl.contains("snr") || lbl.contains("noise") || lbl.contains("safety coefficient")) -> snrDown = RouterSecurityHelper.normalizeDbMetric(v)
+                    snrUp == null && n != null && lbl.contains("upstream") && (lbl.contains("snr") || lbl.contains("noise") || lbl.contains("safety coefficient")) -> snrUp = RouterSecurityHelper.normalizeDbMetric(v)
                     attDown == null && n != null && lbl.contains("downstream") && lbl.contains("attenuation") -> attDown = RouterSecurityHelper.normalizeDbMetric(v)
                     attUp == null && n != null && lbl.contains("upstream") && lbl.contains("attenuation") -> attUp = RouterSecurityHelper.normalizeDbMetric(v)
-                    dslStatus == null && (lbl.contains("line status") || lbl.contains("dsl status") || lbl.contains("modulation")) -> dslStatus = v
+                    dslStatus == null && (lbl.contains("synchronization status") || lbl.contains("line status") || lbl.contains("dsl status") || lbl.contains("line standard") || lbl.contains("modulation")) -> dslStatus = v
                     wanIp == null && (lbl.contains("wan ip") || lbl.contains("external ip")) && RouterSecurityHelper.isValidWanIpv4(v) -> wanIp = v
                 }
             }
