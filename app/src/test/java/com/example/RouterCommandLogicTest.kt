@@ -578,6 +578,21 @@ class RouterCommandLogicTest {
             assertEquals("192.168.1.254", cfg.endIp)
             assertEquals("1.1.1.1", cfg.primaryDns)
             assertEquals("1.0.0.1", cfg.secondaryDns)
+            assertEquals("255.255.255.0", manager.prefixLengthToSubnetMask(24))
+            assertEquals("255.255.0.0", manager.prefixLengthToSubnetMask(16))
+
+            val dnsJs = com.example.router.HuaweiJsScripts.buildApplyDnsDhcpScript(
+                dhcpEnabled = true,
+                startIp = null,
+                endIp = null,
+                leaseTime = null,
+                primaryDns = "163.121.128.134",
+                secondaryDns = "163.121.128.135"
+            )
+            assertTrue(dnsJs.contains("163.121.128.134"))
+            assertTrue(dnsJs.contains("163.121.128.135"))
+            assertTrue(dnsJs.contains("X_HW_DNSList"))
+            assertTrue(dnsJs.contains("autoDns"))
         } finally {
             manager.dispose()
         }

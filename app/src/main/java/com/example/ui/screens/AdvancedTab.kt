@@ -130,11 +130,36 @@ fun AdvancedTab(
                 }
 
                 if (snapshot.dnsServers.isNotEmpty()) {
-                    snapshot.dnsServers.forEachIndexed { index, dns ->
+                    val ipv4Dns = snapshot.dnsServers.filter { !it.contains(":") }
+                    val ipv6LinkLocalDns = snapshot.dnsServers.filter { it.startsWith("fe80:", ignoreCase = true) }
+                    val ipv6PublicDns = snapshot.dnsServers.filter { it.contains(":") && !it.startsWith("fe80:", ignoreCase = true) }
+
+                    ipv4Dns.forEachIndexed { index, dns ->
                         InfoRow(
-                            label = "DNS الجهاز الحالي #${index + 1}",
+                            label = if (index == 0) "DNS الجهاز (الأساسي)" else if (index == 1) "DNS الجهاز (الثانوي)" else "DNS الجهاز #${index + 1}",
                             value = dns,
                             icon = Icons.Default.Wifi
+                        )
+                    }
+                    ipv6PublicDns.forEachIndexed { index, dns ->
+                        InfoRow(
+                            label = "DNS IPv6 #${index + 1}",
+                            value = dns,
+                            icon = Icons.Default.Wifi
+                        )
+                    }
+                    ipv6LinkLocalDns.forEach { dns ->
+                        InfoRow(
+                            label = "DNS الراوتر المحلي (IPv6)",
+                            value = dns,
+                            icon = Icons.Default.Router
+                        )
+                    }
+                    if (ipv6LinkLocalDns.isNotEmpty()) {
+                        Text(
+                            text = "ملاحظة: fe80::1%wlan0 هو عنوان الراوتر الداخلي لطلبات IPv6 (طبيعي تمامًا) وليس خادمًا خارجيًا.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -159,13 +184,13 @@ fun AdvancedTab(
                         enabled = !actionStatus.isBusy,
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("advanced_dns_dhcp_button"),
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("تعديل DNS / DHCP", fontWeight = FontWeight.Bold)
+                        Text("تعديل الإعدادات", fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                     FilledTonalButton(
                         onClick = {
@@ -619,6 +644,7 @@ private fun PingStatTile(label: String, value: String, modifier: Modifier = Modi
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DnsDhcpEditDialog(
     initial: DnsDhcpConfig,
@@ -653,19 +679,20 @@ private fun DnsDhcpEditDialog(
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     FilterChip(
-                        selected = primaryDns == "1.1.1.1",
+                        selected = primaryDns == "163.121.128.134",
                         onClick = {
-                            primaryDns = "1.1.1.1"
-                            secondaryDns = "1.0.0.1"
+                            primaryDns = "163.121.128.134"
+                            secondaryDns = "163.121.128.135"
                             error = null
                         },
-                        label = { Text("Cloudflare", fontSize = 11.sp) },
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        label = { Text("WE مصر", fontSize = 12.sp) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("dns_preset_we")
                     )
                     FilterChip(
                         selected = primaryDns == "8.8.8.8",
@@ -674,8 +701,18 @@ private fun DnsDhcpEditDialog(
                             secondaryDns = "8.8.4.4"
                             error = null
                         },
-                        label = { Text("Google", fontSize = 11.sp) },
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        label = { Text("Google", fontSize = 12.sp) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("dns_preset_google")
+                    )
+                    FilterChip(
+                        selected = primaryDns == "1.1.1.1",
+                        onClick = {
+                            primaryDns = "1.1.1.1"
+                            secondaryDns = "1.0.0.1"
+                            error = null
+                        },
+                        label = { Text("Cloudflare", fontSize = 12.sp) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("dns_preset_cloudflare")
                     )
                     FilterChip(
                         selected = primaryDns == "94.140.14.14",
@@ -684,8 +721,8 @@ private fun DnsDhcpEditDialog(
                             secondaryDns = "94.140.14.15"
                             error = null
                         },
-                        label = { Text("AdGuard", fontSize = 11.sp) },
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        label = { Text("AdGuard", fontSize = 12.sp) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("dns_preset_adguard")
                     )
                 }
 

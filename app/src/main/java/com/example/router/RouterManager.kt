@@ -381,7 +381,7 @@ class RouterManager(private val context: Context) {
             logMessage("تم اكتشاف بوابة الراوتر تلقائيًا: $detectedGateway")
         }
 
-        val subnetStr = prefixLen?.let { "/$it" }
+        val subnetStr = prefixLen?.let { prefixLengthToSubnetMask(it) }
         val snapshot = LocalNetworkSnapshot(
             isWifiConnected = isWifiConnected,
             isCellularOnly = isCellularOnly,
@@ -398,6 +398,19 @@ class RouterManager(private val context: Context) {
         )
         _networkSnapshot.value = snapshot
         return snapshot
+    }
+
+    internal fun prefixLengthToSubnetMask(prefixLen: Int): String {
+        val clamped = prefixLen.coerceIn(0, 32)
+        val mask = if (clamped == 0) 0 else (-1 shl (32 - clamped))
+        return String.format(
+            Locale.US,
+            "%d.%d.%d.%d",
+            (mask ushr 24) and 0xFF,
+            (mask ushr 16) and 0xFF,
+            (mask ushr 8) and 0xFF,
+            mask and 0xFF
+        )
     }
 
     private data class PortProbeOutcome(

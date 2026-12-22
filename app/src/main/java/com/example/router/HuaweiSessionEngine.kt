@@ -1657,7 +1657,11 @@ class HuaweiSessionEngine(
                     val changedArr = resObj.optJSONArray("changed")?.let { arr ->
                         (0 until arr.length()).joinToString(", ") { arr.optString(it) }
                     }.orEmpty()
-                    routerManager.logMessage("أُرسل تعديل DNS/DHCP via ${resObj.optString("method")} [$changedArr]")
+                    val skippedList = resObj.optJSONArray("skipped")?.let { arr ->
+                        (0 until arr.length()).map { arr.optString(it) }
+                    }.orEmpty()
+                    routerManager.logMessage("أُرسل تعديل DNS/DHCP via ${resObj.optString("method")} [$changedArr]" +
+                        (if (skippedList.isNotEmpty()) " skipped=[${skippedList.joinToString(", ")}]" else ""))
 
                     val captured = awaitCommandResponse(preActionMs, timeoutMs = 6_000)
                     val alertErr = lastJsAlert?.trim().orEmpty()
@@ -1668,13 +1672,49 @@ class HuaweiSessionEngine(
                         return@withLock failWith("رفض الراوتر الطلب (HTTP ${captured.status})", RouterPageTarget.DNS_LAN_DHCP)
                     }
 
-                    // Reload dhcp2.asp to confirm saved values directly from the router
+                    // Reload dhcp2.asp and STRICTLY verify the router actually persisted the requested DNS/DHCP values
                     loadUrlAndWaitReady("$base$path", timeoutMs = 8_000, hintSelector = "input[id*='dhcp' i], input[id*='dns' i]")
-                    delay(300)
+                    delay(350)
                     val verifyRaw = evalJs(HuaweiJsScripts.EXTRACT_DNS_DHCP_JS, timeoutMs = 4_000)
-                    routerManager.applyDnsDhcpExtraction(verifyRaw, sourcePath = path)
+                    val verifyCfg = routerManager.applyDnsDhcpExtraction(verifyRaw, sourcePath = path)
 
-                    val msg = "تم حفظ إعدادات الشبكة داخل الراوتر ($changedArr)"
+                    val dnsMissingFromDom = (cleanDns1 != null && "primaryDns" in skippedList) ||
+                        (cleanDns2 != null && "secondaryDns" in skippedList)
+                    if (dnsMissingFromDom) {
+                        val diag = parseJson(verifyRaw)
+                        val dbgInps = diag.optJSONArray("debugInputs")?.let { arr ->
+                            (0 until arr.length()).joinToString(", ") { arr.optString(it) }
+                        }.orEmpty()
+                        if (dbgInps.isNotBlank()) routerManager.logMessage("حقول $path المكتشفة: $dbgInps")
+                        return@withLock failWith(
+                            "حقول DNS غير متاحة للتعديل في صفحة الراوتر الحالية ($path). افتح سجل التشخيص لمعرفة أسماء الحقول الفعلية.",
+                            RouterPageTarget.DNS_LAN_DHCP
+                        )
+                    }
+
+                    if (cleanDns1 != null && !verifyCfg.primaryDns.isNullOrBlank() && verifyCfg.primaryDns != cleanDns1) {
+                        return@withLock failWith(
+                            "لم يطبّق الراوتر DNS الأساسي المطلوب ($cleanDns1) — ما زال يعرض: ${verifyCfg.primaryDns}.",
+                            RouterPageTarget.DNS_LAN_DHCP
+                        )
+                    }
+                    if (cleanDns2 != null && !verifyCfg.secondaryDns.isNullOrBlank() && verifyCfg.secondaryDns != cleanDns2) {
+                        return@withLock failWith(
+                            "لم يطبّق الراوتر DNS الثانوي المطلوب ($cleanDns2) — ما زال يعرض: ${verifyCfg.secondaryDns}.",
+                            RouterPageTarget.DNS_LAN_DHCP
+                        )
+                    }
+
+                    val confirmedDns = cleanDns1 != null && verifyCfg.primaryDns == cleanDns1 &&
+                        (cleanDns2 == null || verifyCfg.secondaryDns == cleanDns2)
+                    val msg = when {
+                        confirmedDns ->
+                            "تم تأكيد تطبيق DNS داخل الراوتر (${cleanDns1}${if (cleanDns2 != null) " / $cleanDns2" else ""}). افصل الواي فاي وأعد الاتصال ليأخذ الهاتف العنوان الجديد."
+                        cleanDns1 != null && verifyCfg.primaryDns.isNullOrBlank() ->
+                            "أُرسل أمر DNS ($cleanDns1) بدون خطأ، لكن لم تُرجع الصفحة القيمة للتحقق النهائي (UNVERIFIED)."
+                        else ->
+                            "تم حفظ إعدادات الشبكة داخل الراوتر ($changedArr)"
+                    }
                     routerManager.setActionStatus(isBusy = false, message = msg, markSuccess = true)
                     return@withLock RouterCommandResult.Success(msg)
                 }

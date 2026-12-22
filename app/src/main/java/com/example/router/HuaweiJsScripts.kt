@@ -2265,11 +2265,48 @@ object HuaweiJsScripts {
                         }
                     }
 
+                    // If router exposes a DNS mode select (Auto/ISP vs Manual/Static) or Auto/ISP checkbox, switch to Manual first
+                    if ($dns1Val !== null || $dns2Val !== null) {
+                        var autoDnsCb = targetDoc.querySelector('#dnsFromIsp, #autoDns, #AutoGetDns, input[id*="DnsFromIsp" i][type="checkbox"], input[id*="AutoDns" i][type="checkbox"]');
+                        if (autoDnsCb && !autoDnsCb.disabled && autoDnsCb.checked) {
+                            autoDnsCb.click();
+                            changed.push('manualDnsMode');
+                        }
+                        var dnsSelects = targetDoc.querySelectorAll('#MainDnsType, #dnsType, #dhcpDnsType, select[id*="dns" i], select[name*="dns" i]');
+                        for (var ds = 0; ds < dnsSelects.length; ds++) {
+                            var sel = dnsSelects[ds];
+                            if (sel.disabled || !sel.options) continue;
+                            for (var oi = 0; oi < sel.options.length; oi++) {
+                                var opt = sel.options[oi];
+                                var meta = ((opt.text || '') + ' ' + (opt.value || '')).toLowerCase();
+                                if (meta.indexOf('manual') >= 0 || meta.indexOf('static') >= 0 || meta.indexOf('user') >= 0 || meta.indexOf('custom') >= 0) {
+                                    if (sel.selectedIndex !== oi) {
+                                        sel.selectedIndex = oi;
+                                        sel.dispatchEvent(new targetWin.Event('change', { bubbles: true }));
+                                        changed.push('dnsModeSelect');
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     setFirst(['#mainstartipaddr', '#dhcpEthStart', '#StartIP', 'input[id*="mainstartip" i]', 'input[id*="StartIp" i]', 'input[id*="MinAddress" i]'], $startVal, 'startIp');
                     setFirst(['#mainendipaddr', '#dhcpEthEnd', '#EndIP', 'input[id*="mainendip" i]', 'input[id*="EndIp" i]', 'input[id*="MaxAddress" i]'], $endVal, 'endIp');
                     setFirst(['#MainLeasedTime', '#dhcpLeasedTime', 'input[id*="LeasedTime" i]', 'input[id*="LeaseTime" i]'], $leaseVal, 'leaseTime');
                     setFirst(['#dnsMainPri', '#PrimaryDNS', '#priDns', '#MainPriDns', 'input[id*="dnsMainPri" i]', 'input[id*="PrimaryDns" i]', 'input[id*="DnsPri" i]', 'input[name*="dns1" i]'], $dns1Val, 'primaryDns');
                     setFirst(['#dnsMainSec', '#SecondaryDNS', '#secDns', '#MainSecDns', 'input[id*="dnsMainSec" i]', 'input[id*="SecondaryDns" i]', 'input[id*="DnsSec" i]', 'input[name*="dns2" i]'], $dns2Val, 'secondaryDns');
+
+                    // Fallback for Huawei firmware that uses a single comma-separated DNSServers / X_HW_DNSList input
+                    if (($dns1Val !== null || $dns2Val !== null) && changed.indexOf('primaryDns') < 0 && changed.indexOf('secondaryDns') < 0) {
+                        var listInput = targetDoc.querySelector('input[name*="X_HW_DNSList" i], input[name*="DNSServers" i], input[id*="DnsList" i]');
+                        if (listInput && !listInput.disabled) {
+                            var combined = [$dns1Val, $dns2Val].filter(function(x) { return x !== null && x.length > 0; }).join(',');
+                            __setInputVal(listInput, targetWin, combined);
+                            changed.push('dnsList');
+                            skipped = skipped.filter(function(s) { return s !== 'primaryDns' && s !== 'secondaryDns'; });
+                        }
+                    }
 
                     if (changed.length === 0) {
                         return JSON.stringify({ ok: false, reason: 'no_editable_fields', skipped: skipped });
