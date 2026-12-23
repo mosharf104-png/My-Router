@@ -223,7 +223,7 @@ fun LoginScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Router,
-                            contentDescription = "شعار راوتر وي",
+                            contentDescription = "شعار الراوتر بسهولة",
                             tint = Color.White,
                             modifier = Modifier.size(36.dp)
                         )

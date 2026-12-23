@@ -60,6 +60,10 @@ object GoogleAuthHelper {
             onUnauthenticated()
             return
         }
+        if (clientId.isBlank()) {
+            onUnauthenticated()
+            return
+        }
         val googleIdOption = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(true)
             .setServerClientId(clientId)
@@ -102,6 +106,10 @@ object GoogleAuthHelper {
             context.getString(R.string.default_web_client_id)
         } catch (_: Exception) {
             onAuthError("إعدادات Google Sign-In غير متوفرة.")
+            return
+        }
+        if (clientId.isBlank()) {
+            onAuthError("إعدادات Google Sign-In غير متوفرة في هذه النسخة (يلزم ملف google-services.json).")
             return
         }
         val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
