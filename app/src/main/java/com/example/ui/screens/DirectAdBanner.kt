@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -13,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -22,11 +24,13 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.analytics.AdAnalyticsRepository
 import com.example.analytics.AdBanner
+import com.example.analytics.ImageCompressHelper
 import kotlinx.coroutines.launch
 
 /**
  * Compact, non-intrusive direct advertiser banner.
- * Tracks deduplicated unique viewers & impressions per signed-in user and validates https:// click URLs.
+ * Tracks deduplicated unique viewers & impressions per signed-in user, supports uploaded Base64
+ * banner artwork or HTTPS image URLs, and validates https:// click URLs.
  */
 @Composable
 fun DirectAdBanner(
@@ -45,6 +49,10 @@ fun DirectAdBanner(
 
     val safeTargetUrl = banner.targetUrl.trim().takeIf { it.startsWith("https://") }
     val safeImageUrl = banner.imageUrl.trim().takeIf { it.startsWith("https://") }
+    val bannerBitmap = remember(banner.imageBase64) {
+        ImageCompressHelper.decodeBase64ToBitmap(banner.imageBase64)
+    }
+    val hasVisualMedia = bannerBitmap != null || safeImageUrl != null
 
     Card(
         modifier = modifier
@@ -73,14 +81,24 @@ fun DirectAdBanner(
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (safeImageUrl != null) {
+            if (bannerBitmap != null) {
+                Image(
+                    bitmap = bannerBitmap.asImageBitmap(),
+                    contentDescription = banner.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(128.dp)
+                        .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                )
+            } else if (safeImageUrl != null) {
                 AsyncImage(
                     model = safeImageUrl,
                     contentDescription = banner.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(110.dp)
+                        .height(128.dp)
                         .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 )
             }
@@ -91,7 +109,7 @@ fun DirectAdBanner(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (safeImageUrl == null) {
+                if (!hasVisualMedia) {
                     Surface(
                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
                         shape = RoundedCornerShape(10.dp)

@@ -18,6 +18,7 @@
         "title": { "type": "string", "description": "Short Arabic/English headline displayed on the banner." },
         "description": { "type": "string", "description": "Optional short description of the advertiser offer." },
         "imageUrl": { "type": "string", "description": "Optional HTTPS image URL for the banner artwork." },
+        "imageBase64": { "type": "string", "description": "Optional compressed JPEG banner image encoded as Base64 (<= 450000 chars) uploaded directly from the developer phone." },
         "targetUrl": { "type": "string", "description": "HTTPS URL opened when a user taps the banner." },
         "ctaLabel": { "type": "string", "description": "Short call-to-action button label." },
         "active": { "type": "boolean", "description": "Whether the banner is currently visible inside the app." },
@@ -37,6 +38,22 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Client must write FieldValue.serverTimestamp()." }
       },
       "required": ["whatsappEnabled", "updatedBy", "updatedAt"]
+    },
+    "AppUpdateConfig": {
+      "title": "AppUpdateConfig",
+      "description": "Public non-PII remote app update alert settings controlled exclusively by admin.",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Whether the update dialog is active." },
+        "latestVersionCode": { "type": "integer", "description": "Target Android versionCode that triggers the update prompt when higher than installed." },
+        "latestVersionName": { "type": "string", "description": "Human-readable version label shown to users (e.g., 1.1)." },
+        "message": { "type": "string", "description": "Short release notes or update message shown in the dialog." },
+        "downloadUrl": { "type": "string", "description": "Optional HTTPS link to download the latest APK/update." },
+        "forceUpdate": { "type": "boolean", "description": "If true, hides the dismiss button until the user updates." },
+        "updatedBy": { "type": "string", "description": "Admin UID who updated this config." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must write FieldValue.serverTimestamp()." }
+      },
+      "required": ["enabled", "latestVersionCode", "forceUpdate", "updatedBy", "updatedAt"]
     },
     "BannerViewer": {
       "title": "BannerViewer",
@@ -120,7 +137,7 @@
     },
     "/app_config/{configId}": {
       "schema": { "$ref": "#/entities/SupportConfig" },
-      "description": "Public non-PII app support configuration controlled by admin."
+      "description": "Public non-PII app configs ('support' for WhatsApp handoff, 'update' for remote update prompt) controlled by admin."
     },
     "/app_users/{userId}": {
       "schema": { "$ref": "#/entities/AppUserPresence" },

@@ -1,5 +1,7 @@
 package com.example
 
+import android.content.Intent
+import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -63,6 +66,8 @@ class MainActivity : ComponentActivity() {
                         val detectedRouter by routerManager.detectedRouterState.collectAsState()
                         val activeBanner by adAnalyticsRepository.observeActiveBanner()
                             .collectAsState(initial = null)
+                        val updateConfig by adAnalyticsRepository.observeUpdateConfig()
+                            .collectAsState(initial = null)
                         val coroutineScope = rememberCoroutineScope()
                         val credentialManager = remember {
                             runCatching { CredentialManager.create(this@MainActivity) }.getOrNull()
@@ -104,6 +109,7 @@ class MainActivity : ComponentActivity() {
                         var showDebugTrace by remember { mutableStateOf(false) }
                         var showSupportChat by remember { mutableStateOf(false) }
                         var showAdminPanel by remember { mutableStateOf(false) }
+                        var dismissedUpdateVersion by remember { mutableStateOf<Int?>(null) }
 
                         if (authState is RouterAuthState.Authenticated) {
                             MainScreen(
@@ -243,6 +249,90 @@ class MainActivity : ComponentActivity() {
                             AdsAdminDialog(
                                 repository = adAnalyticsRepository,
                                 onDismiss = { showAdminPanel = false }
+                            )
+                        }
+
+                        // Remote in-app update dialog controlled from Developer Panel (app_config/update)
+                        val activeUpdate = updateConfig?.takeIf { cfg ->
+                            cfg.enabled &&
+                                cfg.latestVersionCode > BuildConfig.VERSION_CODE &&
+                                (cfg.forceUpdate || dismissedUpdateVersion != cfg.latestVersionCode)
+                        }
+                        activeUpdate?.let { cfg ->
+                            val safeDownloadUrl = cfg.downloadUrl.trim().takeIf { it.startsWith("https://") }
+                            val versionLabel = cfg.latestVersionName.trim().ifBlank { "#${cfg.latestVersionCode}" }
+                            val canDismissLater = !cfg.forceUpdate || safeDownloadUrl == null
+                            AlertDialog(
+                                onDismissRequest = {
+                                    if (canDismissLater) {
+                                        dismissedUpdateVersion = cfg.latestVersionCode
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        Icons.Default.SystemUpdate,
+                                        contentDescription = "تحديث متاح",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                title = {
+                                    Text("يتوفر تحديث جديد ($versionLabel)", fontWeight = FontWeight.Bold)
+                                },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = cfg.message.trim().ifBlank {
+                                                "تم إصدار نسخة أحدث من التطبيق تتضمن تحسينات ومزايا جديدة."
+                                            },
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        if (cfg.forceUpdate && safeDownloadUrl != null) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.errorContainer,
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = "هذا التحديث مهم ويفضّل تثبيته الآن للاستمرار بأفضل أداء.",
+                                                    modifier = Modifier.padding(10.dp),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "إصدارك الحالي: v${BuildConfig.VERSION_NAME}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                confirmButton = {
+                                    if (safeDownloadUrl != null) {
+                                        Button(
+                                            onClick = {
+                                                try {
+                                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeDownloadUrl)))
+                                                } catch (_: Exception) {
+                                                }
+                                            }
+                                        ) {
+                                            Text("تحديث الآن")
+                                        }
+                                    } else {
+                                        Button(onClick = { dismissedUpdateVersion = cfg.latestVersionCode }) {
+                                            Text("حسنًا")
+                                        }
+                                    }
+                                },
+                                dismissButton = {
+                                    if (canDismissLater && safeDownloadUrl != null) {
+                                        OutlinedButton(
+                                            onClick = { dismissedUpdateVersion = cfg.latestVersionCode }
+                                        ) {
+                                            Text("لاحقًا")
+                                        }
+                                    }
+                                }
                             )
                         }
                     }

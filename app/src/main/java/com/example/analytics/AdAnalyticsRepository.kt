@@ -68,6 +68,7 @@ class AdAnalyticsRepository private constructor(
     companion object {
         const val ACTIVE_BANNER_ID = "current"
         const val SUPPORT_CONFIG_ID = "support"
+        const val UPDATE_CONFIG_ID = "update"
         private const val ONLINE_WINDOW_MS = 5 * 60 * 1000L
         private const val OWNER_ADMIN_EMAIL = "mosharf104@gmail.com"
         private const val UNAVAILABLE_MSG = "الخدمات السحابية غير مفعّلة في هذه النسخة (يلزم ملف google-services.json)."
@@ -161,6 +162,18 @@ class AdAnalyticsRepository private constructor(
             }
     }
 
+    suspend fun fetchBannerForAdmin(): AdBanner? {
+        val firestore = db ?: return null
+        return try {
+            val snap = firestore.collection("ad_banners").document(ACTIVE_BANNER_ID).get().await()
+            snap.toObject(AdBanner::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun fetchSupportConfig(): SupportConfig? {
         val firestore = db ?: return null
         return try {
@@ -169,6 +182,37 @@ class AdAnalyticsRepository private constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun observeUpdateConfig(): Flow<AppUpdateConfig?> {
+        val firestore = db ?: return flowOf(null)
+        return firestore.collection("app_config").document(UPDATE_CONFIG_ID)
+            .snapshots()
+            .map { snap ->
+                snap.toObject(AppUpdateConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+            .catch { error ->
+                val fsErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (fsErr == null && error is CancellationException) throw error
+                if (fsErr != null && fsErr.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    handleFirestoreError(fsErr, OperationType.GET, "app_config/$UPDATE_CONFIG_ID")
+                }
+                emit(null)
+            }
+    }
+
+    suspend fun fetchUpdateConfig(): AppUpdateConfig? {
+        val firestore = db ?: return null
+        return try {
+            val snap = firestore.collection("app_config").document(UPDATE_CONFIG_ID).get().await()
+            snap.toObject(AppUpdateConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             null
         }
     }
@@ -307,7 +351,8 @@ class AdAnalyticsRepository private constructor(
         imageUrl: String,
         targetUrl: String,
         ctaLabel: String,
-        active: Boolean
+        active: Boolean,
+        imageBase64: String = ""
     ): Result<Unit> {
         val firestore = db ?: return unavailableFailure()
         val path = "ad_banners/$ACTIVE_BANNER_ID"
@@ -317,14 +362,17 @@ class AdAnalyticsRepository private constructor(
             require(cleanTitle.isNotEmpty()) { "يرجى إدخال عنوان الإعلان" }
             val cleanImg = imageUrl.trim()
             val cleanUrl = targetUrl.trim()
+            val cleanBase64 = imageBase64.trim()
             require(cleanImg.isEmpty() || cleanImg.startsWith("https://")) { "رابط الصورة يجب أن يبدأ بـ https://" }
             require(cleanUrl.isEmpty() || cleanUrl.startsWith("https://")) { "رابط الإعلان يجب أن يبدأ بـ https://" }
+            require(cleanBase64.length <= 450_000) { "حجم صورة البانر كبير جدًا بعد الضغط" }
 
             val docRef = firestore.collection("ad_banners").document(ACTIVE_BANNER_ID)
             val payload = mapOf(
                 "title" to cleanTitle,
                 "description" to description.trim().take(300),
                 "imageUrl" to cleanImg.take(500),
+                "imageBase64" to cleanBase64,
                 "targetUrl" to cleanUrl.take(500),
                 "ctaLabel" to ctaLabel.trim().take(40),
                 "active" to active,
@@ -359,6 +407,44 @@ class AdAnalyticsRepository private constructor(
             val payload = mapOf(
                 "whatsappEnabled" to whatsappEnabled,
                 "whatsappNumber" to digits,
+                "updatedBy" to uid,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val snap = docRef.get().await()
+            if (snap.exists()) docRef.update(payload).await() else docRef.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveUpdateConfig(
+        enabled: Boolean,
+        latestVersionCode: Int,
+        latestVersionName: String,
+        message: String,
+        downloadUrl: String,
+        forceUpdate: Boolean
+    ): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
+        val path = "app_config/$UPDATE_CONFIG_ID"
+        return try {
+            val uid = requireUserId()
+            require(latestVersionCode in 1..999_999) { "رقم الإصدار (Version Code) يجب أن يكون رقمًا صحيحًا أكبر من 0" }
+            val cleanUrl = downloadUrl.trim()
+            require(cleanUrl.isEmpty() || cleanUrl.startsWith("https://")) { "رابط التحميل يجب أن يبدأ بـ https://" }
+
+            val docRef = firestore.collection("app_config").document(UPDATE_CONFIG_ID)
+            val payload = mapOf(
+                "enabled" to enabled,
+                "latestVersionCode" to latestVersionCode,
+                "latestVersionName" to latestVersionName.trim().take(24),
+                "message" to message.trim().take(500),
+                "downloadUrl" to cleanUrl.take(500),
+                "forceUpdate" to forceUpdate,
                 "updatedBy" to uid,
                 "updatedAt" to FieldValue.serverTimestamp()
             )

@@ -21,6 +21,14 @@ jobs:
         java-version: '21'
         cache: gradle
 
+    - name: Cache Robolectric runtime jars
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository
+        key: robolectric-m2-${{ runner.os }}-sdk36-${{ hashFiles('gradle/libs.versions.toml') }}
+        restore-keys: |
+          robolectric-m2-${{ runner.os }}-
+
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 

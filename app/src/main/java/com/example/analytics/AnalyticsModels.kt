@@ -12,6 +12,7 @@ data class AdBanner(
     val title: String = "",
     val description: String = "",
     val imageUrl: String = "",
+    val imageBase64: String = "",
     val targetUrl: String = "",
     val ctaLabel: String = "",
     val active: Boolean = false,
@@ -25,6 +26,20 @@ data class SupportConfig(
     @DocumentId val id: String = "",
     val whatsappEnabled: Boolean = false,
     val whatsappNumber: String = "",
+    val updatedBy: String = "",
+    val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AppUpdateConfig(
+    @DocumentId val id: String = "",
+    val enabled: Boolean = false,
+    val latestVersionCode: Int = 1,
+    val latestVersionName: String = "",
+    val message: String = "",
+    val downloadUrl: String = "",
+    val forceUpdate: Boolean = false,
     val updatedBy: String = "",
     val updatedAt: Timestamp? = null
 )

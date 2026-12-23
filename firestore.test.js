@@ -410,3 +410,81 @@ test("Support config: public get for 'support' only; admin-only writes", async (
     updatedAt: new Date(Date.now() - 1000),
   }));
 });
+
+test("Ad banner imageBase64 and app_config/update: enforce size/URL/admin checks", async () => {
+  const past = new Date(Date.now() - 5000);
+  const adminDb = adminContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Valid compressed imageBase64 accepted
+  await assertSucceeds(
+    adminDb.collection("ad_banners").doc("current").set({
+      title: "بانر مرفوع من الهاتف",
+      description: "عرض مميز",
+      imageUrl: "",
+      imageBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      targetUrl: "https://example.com/promo",
+      ctaLabel: "اعرف أكثر",
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Oversized imageBase64 rejected (> 450000 chars)
+  await assertFails(
+    adminDb.collection("ad_banners").doc("too_big").set({
+      title: "Too big",
+      imageBase64: "A".repeat(450001),
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Admin creates app_config/update
+  await assertSucceeds(
+    adminDb.collection("app_config").doc("update").set({
+      enabled: true,
+      latestVersionCode: 2,
+      latestVersionName: "1.1",
+      message: "تحديث جديد يتضمن تحسينات في الأداء",
+      downloadUrl: "https://example.com/app-v1.1.apk",
+      forceUpdate: false,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Public can read app_config/update
+  await assertSucceeds(unauthDb.collection("app_config").doc("update").get());
+
+  // Non-admin cannot read unknown app_config doc or write update config
+  await assertFails(unauthDb.collection("app_config").doc("secrets").get());
+  await assertFails(
+    aliceDb.collection("app_config").doc("update").update({
+      latestVersionCode: 99,
+      updatedBy: ALICE_UID,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Unsafe non-https downloadUrl rejected
+  await assertFails(
+    adminDb.collection("app_config").doc("update").update({
+      downloadUrl: "http://insecure.example.com/app.apk",
+      updatedBy: ADMIN_UID,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Invalid latestVersionCode rejected
+  await assertFails(
+    adminDb.collection("app_config").doc("update").update({
+      latestVersionCode: 0,
+      updatedBy: ADMIN_UID,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+});

@@ -41,6 +41,7 @@ service cloud.firestore {
       return data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
              (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
              (!('imageUrl' in data) || isSafeHttpsUrl(data.imageUrl)) &&
+             (!('imageBase64' in data) || (data.imageBase64 is string && data.imageBase64.size() <= 450000)) &&
              (!('targetUrl' in data) || isSafeHttpsUrl(data.targetUrl)) &&
              (!('ctaLabel' in data) || (data.ctaLabel is string && data.ctaLabel.size() <= 40)) &&
              data.active is bool &&
@@ -51,6 +52,17 @@ service cloud.firestore {
     function isValidSupportConfig(data) {
       return data.whatsappEnabled is bool &&
              (!('whatsappNumber' in data) || (data.whatsappNumber is string && (data.whatsappNumber.size() == 0 || data.whatsappNumber.matches('^\\d{8,16}$')))) &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidUpdateConfig(data) {
+      return data.enabled is bool &&
+             data.latestVersionCode is int && data.latestVersionCode >= 1 && data.latestVersionCode <= 999999 &&
+             (!('latestVersionName' in data) || (data.latestVersionName is string && data.latestVersionName.size() <= 24)) &&
+             (!('message' in data) || (data.message is string && data.message.size() <= 500)) &&
+             (!('downloadUrl' in data) || isSafeHttpsUrl(data.downloadUrl)) &&
+             data.forceUpdate is bool &&
              data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -116,18 +128,31 @@ service cloud.firestore {
     }
 
     match /app_config/{configId} {
-      // Non-PII config (optional WhatsApp support number toggled by admin)
-      allow get: if isValidId(configId) && configId == 'support';
+      // Non-PII public config docs ('support' and 'update') managed exclusively by admin
+      allow get: if isValidId(configId) && (configId == 'support' || configId == 'update');
       allow list: if isAdmin();
       allow create: if isAdmin() && isValidId(configId) &&
-                       incoming().keys().hasAll(['whatsappEnabled', 'updatedBy', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['whatsappEnabled', 'whatsappNumber', 'updatedBy', 'updatedAt']) &&
                        incoming().updatedBy == request.auth.uid &&
-                       isValidSupportConfig(incoming());
+                       (
+                         (configId == 'support' &&
+                           incoming().keys().hasAll(['whatsappEnabled', 'updatedBy', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['whatsappEnabled', 'whatsappNumber', 'updatedBy', 'updatedAt']) &&
+                           isValidSupportConfig(incoming())) ||
+                         (configId == 'update' &&
+                           incoming().keys().hasAll(['enabled', 'latestVersionCode', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['enabled', 'latestVersionCode', 'latestVersionName', 'message', 'downloadUrl', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
+                           isValidUpdateConfig(incoming()))
+                       );
       allow update: if isAdmin() && isValidId(configId) &&
-                       isValidSupportConfig(incoming()) &&
                        incoming().updatedBy == request.auth.uid &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['whatsappEnabled', 'whatsappNumber', 'updatedBy', 'updatedAt']);
+                       (
+                         (configId == 'support' &&
+                           isValidSupportConfig(incoming()) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['whatsappEnabled', 'whatsappNumber', 'updatedBy', 'updatedAt'])) ||
+                         (configId == 'update' &&
+                           isValidUpdateConfig(incoming()) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'latestVersionCode', 'latestVersionName', 'message', 'downloadUrl', 'forceUpdate', 'updatedBy', 'updatedAt']))
+                       );
       allow delete: if isAdmin() && isValidId(configId);
     }
 
@@ -138,14 +163,14 @@ service cloud.firestore {
 
       allow create: if isAdmin() && isValidId(bannerId) &&
                        incoming().keys().hasAll(['title', 'active', 'updatedBy', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['title', 'description', 'imageUrl', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['title', 'description', 'imageUrl', 'imageBase64', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']) &&
                        incoming().updatedBy == request.auth.uid &&
                        isValidAdBanner(incoming());
 
       allow update: if isAdmin() && isValidId(bannerId) &&
                        isValidAdBanner(incoming()) &&
                        incoming().updatedBy == request.auth.uid &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'imageUrl', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'imageUrl', 'imageBase64', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']);
 
       allow delete: if isAdmin() && isValidId(bannerId);
 
