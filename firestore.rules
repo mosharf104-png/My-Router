@@ -1,0 +1,257 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        ('email' in request.auth.token &&
+          'email_verified' in request.auth.token &&
+          request.auth.token.email == 'mosharf104@gmail.com' &&
+          request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isSafeHttpsUrl(val) {
+      return val is string && val.size() <= 500 && (val.size() == 0 || val.matches('^https://.+'));
+    }
+
+    function isValidAdBanner(data) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+             (!('imageUrl' in data) || isSafeHttpsUrl(data.imageUrl)) &&
+             (!('targetUrl' in data) || isSafeHttpsUrl(data.targetUrl)) &&
+             (!('ctaLabel' in data) || (data.ctaLabel is string && data.ctaLabel.size() <= 40)) &&
+             data.active is bool &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSupportConfig(data) {
+      return data.whatsappEnabled is bool &&
+             (!('whatsappNumber' in data) || (data.whatsappNumber is string && (data.whatsappNumber.size() == 0 || data.whatsappNumber.matches('^\\d{8,16}$')))) &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBannerViewer(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.bannerId is string && data.bannerId.size() >= 1 && data.bannerId.size() <= 128 &&
+             data.viewCount is int && data.viewCount >= 1 && data.viewCount <= 1000000 &&
+             data.clickCount is int && data.clickCount >= 0 && data.clickCount <= 1000000 &&
+             data.firstViewedAt is timestamp && data.firstViewedAt <= request.time &&
+             data.lastViewedAt is timestamp && data.lastViewedAt <= request.time &&
+             (!('lastClickedAt' in data) || (data.lastClickedAt is timestamp && data.lastClickedAt <= request.time));
+    }
+
+    function isValidAppUser(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.routerFamily is string &&
+             data.routerFamily in ['HUAWEI', 'ZTE', 'TPLINK', 'NOKIA', 'DLINK', 'TENDA_ZYXEL', 'GENERIC'] &&
+             (!('routerModel' in data) || (data.routerModel is string && data.routerModel.size() <= 80)) &&
+             data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 24 &&
+             data.lastDayKey is string && data.lastDayKey.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+             data.lastMonthKey is string && data.lastMonthKey.matches('^\\d{4}-\\d{2}$') &&
+             data.firstSeenAt is timestamp && data.firstSeenAt <= request.time &&
+             data.lastSeenAt is timestamp && data.lastSeenAt <= request.time;
+    }
+
+    function isValidSupportTicket(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.category is string &&
+             data.category in ['SUGGESTION', 'CONNECTION', 'ROUTER_MODEL', 'FEATURE_BUG', 'OTHER'] &&
+             data.message is string && data.message.size() >= 4 && data.message.size() <= 2000 &&
+             data.routerFamily is string &&
+             data.routerFamily in ['HUAWEI', 'ZTE', 'TPLINK', 'NOKIA', 'DLINK', 'TENDA_ZYXEL', 'GENERIC'] &&
+             (!('routerModel' in data) || (data.routerModel is string && data.routerModel.size() <= 80)) &&
+             data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 24 &&
+             (!('screenshotBase64' in data) || (data.screenshotBase64 is string && data.screenshotBase64.size() <= 450000)) &&
+             (!('diagnosticSummary' in data) || (data.diagnosticSummary is string && data.diagnosticSummary.size() <= 2500)) &&
+             data.status is string && data.status in ['NEW', 'IN_REVIEW', 'RESOLVED'] &&
+             (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 500)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSupportMessage(data) {
+      return data.ticketId is string && data.ticketId.size() >= 1 && data.ticketId.size() <= 128 &&
+             data.ticketOwnerId is string && data.ticketOwnerId.size() >= 1 && data.ticketOwnerId.size() <= 128 &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderRole is string && data.senderRole in ['USER', 'ADMIN'] &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 1500 &&
+             (!('screenshotBase64' in data) || (data.screenshotBase64 is string && data.screenshotBase64.size() <= 450000)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(uid) &&
+                       incoming().keys().hasAll(['uid', 'createdAt']) &&
+                       incoming().keys().hasOnly(['uid', 'createdAt']) &&
+                       incoming().uid == uid &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+      allow update, delete: if isAdmin() && isValidId(uid);
+    }
+
+    match /app_config/{configId} {
+      // Non-PII config (optional WhatsApp support number toggled by admin)
+      allow get: if isValidId(configId) && configId == 'support';
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(configId) &&
+                       incoming().keys().hasAll(['whatsappEnabled', 'updatedBy', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['whatsappEnabled', 'whatsappNumber', 'updatedBy', 'updatedAt']) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       isValidSupportConfig(incoming());
+      allow update: if isAdmin() && isValidId(configId) &&
+                       isValidSupportConfig(incoming()) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['whatsappEnabled', 'whatsappNumber', 'updatedBy', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(configId);
+    }
+
+    match /ad_banners/{bannerId} {
+      // Non-PII active ad banner can be read by app users; inactive drafts only by admin
+      allow get: if isValidId(bannerId) && (existing().active == true || isAdmin());
+      allow list: if existing().active == true || isAdmin();
+
+      allow create: if isAdmin() && isValidId(bannerId) &&
+                       incoming().keys().hasAll(['title', 'active', 'updatedBy', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['title', 'description', 'imageUrl', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       isValidAdBanner(incoming());
+
+      allow update: if isAdmin() && isValidId(bannerId) &&
+                       isValidAdBanner(incoming()) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'imageUrl', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(bannerId);
+
+      match /viewers/{viewerId} {
+        allow get: if isSignedIn() && isValidId(bannerId) && isValidId(viewerId) &&
+                      (request.auth.uid == viewerId || isAdmin());
+        allow list: if isAdmin();
+
+        allow create: if isSignedIn() && isValidId(bannerId) && isValidId(viewerId) &&
+                         request.auth.uid == viewerId &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().bannerId == bannerId &&
+                         incoming().keys().hasAll(['userId', 'bannerId', 'viewCount', 'clickCount', 'firstViewedAt', 'lastViewedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'bannerId', 'viewCount', 'clickCount', 'firstViewedAt', 'lastViewedAt', 'lastClickedAt']) &&
+                         incoming().viewCount == 1 &&
+                         incoming().clickCount <= 1 &&
+                         isValidBannerViewer(incoming()) &&
+                         exists(/databases/$(database)/documents/ad_banners/$(bannerId));
+
+        allow update: if isSignedIn() && isValidId(bannerId) && isValidId(viewerId) &&
+                         request.auth.uid == viewerId &&
+                         isValidBannerViewer(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().bannerId == existing().bannerId &&
+                         incoming().firstViewedAt == existing().firstViewedAt &&
+                         incoming().viewCount >= existing().viewCount &&
+                         incoming().viewCount <= existing().viewCount + 1 &&
+                         incoming().clickCount >= existing().clickCount &&
+                         incoming().clickCount <= existing().clickCount + 1 &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['viewCount', 'clickCount', 'lastViewedAt', 'lastClickedAt']);
+
+        allow delete: if isAdmin() && isValidId(bannerId) && isValidId(viewerId);
+      }
+    }
+
+    match /app_users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'routerFamily', 'appVersion', 'lastDayKey', 'lastMonthKey', 'firstSeenAt', 'lastSeenAt']) &&
+                       incoming().keys().hasOnly(['userId', 'routerFamily', 'routerModel', 'appVersion', 'lastDayKey', 'lastMonthKey', 'firstSeenAt', 'lastSeenAt']) &&
+                       isValidAppUser(incoming());
+
+      allow update: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidAppUser(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().firstSeenAt == existing().firstSeenAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['routerFamily', 'routerModel', 'appVersion', 'lastDayKey', 'lastMonthKey', 'lastSeenAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+    }
+
+    match /support_tickets/{ticketId} {
+      // Users can read only their own submitted tickets; admin can read/list all tickets in Owner Inbox
+      allow get: if isSignedIn() && isValidId(ticketId) &&
+                    (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() && isValidId(ticketId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'NEW' &&
+                       !('adminNote' in incoming()) &&
+                       incoming().keys().hasAll(['userId', 'category', 'message', 'routerFamily', 'appVersion', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'category', 'message', 'routerFamily', 'routerModel', 'appVersion', 'screenshotBase64', 'diagnosticSummary', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidSupportTicket(incoming());
+
+      allow update: if isSignedIn() && isValidId(ticketId) &&
+                       isValidSupportTicket(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt'])) ||
+                         (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']))
+                       );
+
+      allow delete: if isAdmin() && isValidId(ticketId);
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(ticketId) && isValidId(messageId) &&
+                      (existing().ticketOwnerId == request.auth.uid || isAdmin());
+        allow list: if isSignedIn() && isValidId(ticketId) &&
+                       (existing().ticketOwnerId == request.auth.uid || isAdmin());
+
+        allow create: if isSignedIn() && isValidId(ticketId) && isValidId(messageId) &&
+                         incoming().keys().hasAll(['ticketId', 'ticketOwnerId', 'senderId', 'senderRole', 'text', 'createdAt']) &&
+                         incoming().keys().hasOnly(['ticketId', 'ticketOwnerId', 'senderId', 'senderRole', 'text', 'screenshotBase64', 'createdAt']) &&
+                         incoming().ticketId == ticketId &&
+                         incoming().senderId == request.auth.uid &&
+                         isValidSupportMessage(incoming()) &&
+                         exists(/databases/$(database)/documents/support_tickets/$(ticketId)) &&
+                         (
+                           (isAdmin() &&
+                             incoming().senderRole == 'ADMIN' &&
+                             incoming().ticketOwnerId == get(/databases/$(database)/documents/support_tickets/$(ticketId)).data.userId) ||
+                           (incoming().senderRole == 'USER' &&
+                             incoming().ticketOwnerId == request.auth.uid &&
+                             get(/databases/$(database)/documents/support_tickets/$(ticketId)).data.userId == request.auth.uid)
+                         );
+
+        allow update: if false;
+        allow delete: if isAdmin() && isValidId(ticketId) && isValidId(messageId);
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
 {
-  "name": "WE Router Control (DN8245V-56)",
-  "description": "Comprehensive Arabic management and control app for Huawei DN8245V-56 WE routers",
+  "name": "الراوتر بسهولة",
+  "description": "التحكم الذكي في رواترات WE و Vodafone و Orange و Etisalat مع الاكتشاف التلقائي، البانر الإعلاني المباشر، الإحصائيات، وشات الدعم الداخلي.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

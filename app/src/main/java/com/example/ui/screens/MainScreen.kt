@@ -13,6 +13,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.analytics.AdAnalyticsRepository
+import com.example.analytics.AdBanner
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
@@ -36,7 +38,11 @@ private enum class MainTab(
 fun MainScreen(
     routerManager: RouterManager,
     sessionEngine: HuaweiSessionEngine,
+    adAnalyticsRepository: AdAnalyticsRepository,
+    activeBanner: AdBanner?,
     onOpenFallbackPage: (RouterPageTarget) -> Unit,
+    onOpenSupportChat: () -> Unit,
+    onOpenAdminPanel: () -> Unit,
     onShowDebug: () -> Unit,
     onLogout: (Boolean) -> Unit
 ) {
@@ -56,12 +62,12 @@ fun MainScreen(
                     title = {
                         Column {
                             Text(
-                                text = "راوتر وي",
+                                text = "الراوتر بسهولة",
                                 fontWeight = FontWeight.ExtraBold,
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "${selectedTab.label} • v2.11",
+                                text = "${selectedTab.label} • v2.12",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.85f)
                             )
@@ -73,6 +79,18 @@ fun MainScreen(
                         actionIconContentColor = Color.White
                     ),
                     actions = {
+                        IconButton(
+                            onClick = onOpenSupportChat,
+                            modifier = Modifier.testTag("topbar_support_button")
+                        ) {
+                            Icon(Icons.Default.SupportAgent, contentDescription = "الدعم والاقتراحات")
+                        }
+                        IconButton(
+                            onClick = onOpenAdminPanel,
+                            modifier = Modifier.testTag("topbar_admin_button")
+                        ) {
+                            Icon(Icons.Default.AdminPanelSettings, contentDescription = "لوحة الإدارة")
+                        }
                         IconButton(
                             onClick = {
                                 if (!actionStatus.isBusy) {
@@ -135,6 +153,8 @@ fun MainScreen(
                 MainTab.DASHBOARD -> DashboardTab(
                     routerManager = routerManager,
                     sessionEngine = sessionEngine,
+                    adAnalyticsRepository = adAnalyticsRepository,
+                    activeBanner = activeBanner,
                     onOpenFallbackPage = onOpenFallbackPage,
                     onShowDebug = onShowDebug
                 )

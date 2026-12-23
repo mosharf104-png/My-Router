@@ -766,8 +766,10 @@ class HuaweiSessionEngine(
             }
             .map { it.first }
         val cached = workingTargetPaths[target]
+        val familyPaths = routerManager.detectedRouterState.value.profile.targetPaths[target].orEmpty()
         val ordered = buildList {
             if (cached != null) add(cached)
+            addAll(familyPaths)
             addAll(target.candidatePaths)
             addAll(dynamicMatches)
         }.distinct()

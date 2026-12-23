@@ -22,6 +22,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.analytics.AdAnalyticsRepository
+import com.example.analytics.AdBanner
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RebootStage
 import com.example.router.RouterAuthState
@@ -35,10 +37,13 @@ import kotlinx.coroutines.launch
 fun DashboardTab(
     routerManager: RouterManager,
     sessionEngine: HuaweiSessionEngine,
+    adAnalyticsRepository: AdAnalyticsRepository,
+    activeBanner: AdBanner?,
     onOpenFallbackPage: (RouterPageTarget) -> Unit,
     onShowDebug: () -> Unit
 ) {
     val info by routerManager.liveRouterInfo.collectAsState()
+    val detectedRouter by routerManager.detectedRouterState.collectAsState()
     val snapshot by routerManager.networkSnapshot.collectAsState()
     val probe by routerManager.probeResult.collectAsState()
     val authState by routerManager.authState.collectAsState()
@@ -77,7 +82,7 @@ fun DashboardTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = info.routerModel ?: "Huawei DN8245V-56",
+                            text = info.routerModel ?: "${detectedRouter.profile.brand} ${detectedRouter.profile.model}",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.ExtraBold,
                             color = Color.White
@@ -133,6 +138,14 @@ fun DashboardTab(
                     )
                 }
             }
+        }
+
+        // Compact Direct Advertiser Banner (if owner published an active banner)
+        if (activeBanner != null) {
+            DirectAdBanner(
+                banner = activeBanner,
+                repository = adAnalyticsRepository
+            )
         }
 
         // Real-time background action / sync feedback banner

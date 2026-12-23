@@ -1,0 +1,557 @@
+package com.example.analytics
+
+import android.content.Context
+import com.example.R
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * Single Firestore repository for:
+ * 1. Direct advertiser banner config (remote-editable without rebuilding APK)
+ * 2. Exact deduplicated unique banner viewers, impressions, and clicks
+ * 3. Anonymous app presence telemetry (installs, online now, DAU/MAU, router family distribution)
+ * 4. Internal two-way support chat tickets & messages (optional screenshots, owner email hidden)
+ *
+ * ALWAYS uses R.string.firestore_database_id — never parameterless getInstance().
+ */
+class AdAnalyticsRepository(private val db: FirebaseFirestore) {
+
+    constructor(context: Context) : this(
+        FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id)
+        )
+    )
+
+    private val auth = Firebase.auth
+
+    companion object {
+        const val ACTIVE_BANNER_ID = "current"
+        const val SUPPORT_CONFIG_ID = "support"
+        private const val ONLINE_WINDOW_MS = 5 * 60 * 1000L
+        private const val OWNER_ADMIN_EMAIL = "mosharf104@gmail.com"
+    }
+
+    private fun requireUserId(): String =
+        auth.currentUser?.uid
+            ?: throw IllegalStateException("يرجى تسجيل الدخول بحساب Google أولًا.")
+
+    fun isCurrentUserAdminSync(): Boolean {
+        val user = auth.currentUser ?: return false
+        return user.email.equals(OWNER_ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified
+    }
+
+    suspend fun checkIsAdmin(): Boolean {
+        val user = auth.currentUser ?: return false
+        if (isCurrentUserAdminSync()) return true
+        return try {
+            val doc = db.collection("admins").document(user.uid).get().await()
+            doc.exists()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun utcDayKey(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date())
+    }
+
+    private fun utcMonthKey(): String {
+        val fmt = SimpleDateFormat("yyyy-MM", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date())
+    }
+
+    // === 1. PUBLIC NON-PII DIRECT AD BANNER & SUPPORT CONFIG ===
+
+    fun observeActiveBanner(): Flow<AdBanner?> =
+        db.collection("ad_banners").document(ACTIVE_BANNER_ID)
+            .snapshots()
+            .map { snap ->
+                val banner = snap.toObject(AdBanner::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                if (banner != null && banner.active && banner.title.isNotBlank()) banner else null
+            }
+            .catch { error ->
+                val fsErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (fsErr == null && error is CancellationException) throw error
+                if (fsErr != null && fsErr.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    handleFirestoreError(fsErr, OperationType.GET, "ad_banners/$ACTIVE_BANNER_ID")
+                }
+                emit(null)
+            }
+
+    suspend fun fetchSupportConfig(): SupportConfig? {
+        return try {
+            val snap = db.collection("app_config").document(SUPPORT_CONFIG_ID).get().await()
+            snap.toObject(SupportConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // === 2. APP PRESENCE TELEMETRY (INSTALLS / ONLINE / DAU / MAU) ===
+
+    suspend fun recordPresence(
+        routerFamily: String,
+        routerModel: String?,
+        appVersion: String
+    ): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val path = "app_users/$uid"
+        return try {
+            val validFamily = routerFamily.takeIf {
+                it in setOf("HUAWEI", "ZTE", "TPLINK", "NOKIA", "DLINK", "TENDA_ZYXEL", "GENERIC")
+            } ?: "GENERIC"
+            val docRef = db.collection("app_users").document(uid)
+            val snap = docRef.get().await()
+            val modelClean = routerModel?.take(80).orEmpty()
+            if (!snap.exists()) {
+                val payload = mapOf(
+                    "userId" to uid,
+                    "routerFamily" to validFamily,
+                    "routerModel" to modelClean.ifBlank { null },
+                    "appVersion" to appVersion.take(24),
+                    "lastDayKey" to utcDayKey(),
+                    "lastMonthKey" to utcMonthKey(),
+                    "firstSeenAt" to FieldValue.serverTimestamp(),
+                    "lastSeenAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                docRef.set(payload).await()
+            } else {
+                val payload = mapOf(
+                    "routerFamily" to validFamily,
+                    "routerModel" to modelClean.ifBlank { null },
+                    "appVersion" to appVersion.take(24),
+                    "lastDayKey" to utcDayKey(),
+                    "lastMonthKey" to utcMonthKey(),
+                    "lastSeenAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                docRef.update(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    // === 3. DEDUPLICATED BANNER IMPRESSIONS, UNIQUE VIEWERS & CLICKS ===
+
+    suspend fun recordBannerImpression(bannerId: String): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        if (bannerId.isBlank()) return Result.success(Unit)
+        val path = "ad_banners/$bannerId/viewers/$uid"
+        return try {
+            val docRef = db.collection("ad_banners").document(bannerId).collection("viewers").document(uid)
+            val snap = docRef.get().await()
+            if (!snap.exists()) {
+                docRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "bannerId" to bannerId,
+                        "viewCount" to 1L,
+                        "clickCount" to 0L,
+                        "firstViewedAt" to FieldValue.serverTimestamp(),
+                        "lastViewedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                val currentViews = (snap.data?.get("viewCount") as? Number)?.toLong() ?: 1L
+                docRef.update(
+                    mapOf(
+                        "viewCount" to (currentViews + 1L),
+                        "lastViewedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun recordBannerClick(bannerId: String): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        if (bannerId.isBlank()) return Result.success(Unit)
+        val path = "ad_banners/$bannerId/viewers/$uid"
+        return try {
+            val docRef = db.collection("ad_banners").document(bannerId).collection("viewers").document(uid)
+            val snap = docRef.get().await()
+            if (!snap.exists()) {
+                docRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "bannerId" to bannerId,
+                        "viewCount" to 1L,
+                        "clickCount" to 1L,
+                        "firstViewedAt" to FieldValue.serverTimestamp(),
+                        "lastViewedAt" to FieldValue.serverTimestamp(),
+                        "lastClickedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                val currentClicks = (snap.data?.get("clickCount") as? Number)?.toLong() ?: 0L
+                docRef.update(
+                    mapOf(
+                        "clickCount" to (currentClicks + 1L),
+                        "lastClickedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    // === 4. OWNER ADMIN CONTROLS & REAL ANALYTICS ===
+
+    suspend fun saveAdBanner(
+        title: String,
+        description: String,
+        imageUrl: String,
+        targetUrl: String,
+        ctaLabel: String,
+        active: Boolean
+    ): Result<Unit> {
+        val path = "ad_banners/$ACTIVE_BANNER_ID"
+        return try {
+            val uid = requireUserId()
+            val cleanTitle = title.trim().take(120)
+            require(cleanTitle.isNotEmpty()) { "يرجى إدخال عنوان الإعلان" }
+            val cleanImg = imageUrl.trim()
+            val cleanUrl = targetUrl.trim()
+            require(cleanImg.isEmpty() || cleanImg.startsWith("https://")) { "رابط الصورة يجب أن يبدأ بـ https://" }
+            require(cleanUrl.isEmpty() || cleanUrl.startsWith("https://")) { "رابط الإعلان يجب أن يبدأ بـ https://" }
+
+            val docRef = db.collection("ad_banners").document(ACTIVE_BANNER_ID)
+            val payload = mapOf(
+                "title" to cleanTitle,
+                "description" to description.trim().take(300),
+                "imageUrl" to cleanImg.take(500),
+                "targetUrl" to cleanUrl.take(500),
+                "ctaLabel" to ctaLabel.trim().take(40),
+                "active" to active,
+                "updatedBy" to uid,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                docRef.update(payload).await()
+            } else {
+                docRef.set(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveSupportConfig(whatsappEnabled: Boolean, whatsappNumber: String): Result<Unit> {
+        val path = "app_config/$SUPPORT_CONFIG_ID"
+        return try {
+            val uid = requireUserId()
+            val digits = whatsappNumber.filter { it.isDigit() }
+            if (whatsappEnabled && digits.length !in 8..16) {
+                error("أدخل رقم واتساب صحيح بالصيغة الدولية (مثال: 201012345678)")
+            }
+            val docRef = db.collection("app_config").document(SUPPORT_CONFIG_ID)
+            val payload = mapOf(
+                "whatsappEnabled" to whatsappEnabled,
+                "whatsappNumber" to digits,
+                "updatedBy" to uid,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val snap = docRef.get().await()
+            if (snap.exists()) docRef.update(payload).await() else docRef.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchOwnerAnalytics(): Result<OwnerAnalyticsSummary> {
+        return try {
+            requireUserId()
+            val usersSnap = db.collection("app_users").get().await()
+            val viewersSnap = db.collection("ad_banners").document(ACTIVE_BANNER_ID).collection("viewers").get().await()
+            val ticketsSnap = db.collection("support_tickets").get().await()
+
+            val nowMs = System.currentTimeMillis()
+            val today = utcDayKey()
+            val month = utcMonthKey()
+            var online = 0
+            var dau = 0
+            var mau = 0
+            val familyCounts = mutableMapOf<String, Int>()
+
+            for (doc in usersSnap.documents) {
+                val lastSeen = doc.getTimestamp("lastSeenAt")?.toDate()?.time ?: 0L
+                if (nowMs - lastSeen <= ONLINE_WINDOW_MS) online++
+                if (doc.getString("lastDayKey") == today) dau++
+                if (doc.getString("lastMonthKey") == month) mau++
+                val fam = doc.getString("routerFamily") ?: "GENERIC"
+                familyCounts[fam] = (familyCounts[fam] ?: 0) + 1
+            }
+
+            var impressions = 0L
+            var clicks = 0L
+            for (doc in viewersSnap.documents) {
+                impressions += (doc.data?.get("viewCount") as? Number)?.toLong() ?: 0L
+                clicks += (doc.data?.get("clickCount") as? Number)?.toLong() ?: 0L
+            }
+
+            val openTickets = ticketsSnap.documents.count {
+                it.getString("status") != TicketStatus.RESOLVED.wireValue
+            }
+
+            Result.success(
+                OwnerAnalyticsSummary(
+                    totalUsers = usersSnap.size(),
+                    onlineNow = online,
+                    dauToday = dau,
+                    mauThisMonth = mau,
+                    uniqueBannerViewers = viewersSnap.size(),
+                    totalBannerImpressions = impressions,
+                    totalBannerClicks = clicks,
+                    routerFamilyCounts = familyCounts,
+                    openTicketsCount = openTickets
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "owner_analytics")
+            Result.failure(e)
+        }
+    }
+
+    // === 5. INTERNAL TWO-WAY SUPPORT CHAT & TICKETS (OWNER EMAIL NEVER EXPOSED) ===
+
+    fun observeMyTickets(): Flow<List<SupportTicket>> = flow {
+        val uid = requireUserId()
+        emitAll(
+            db.collection("support_tickets")
+                .whereEqualTo("userId", uid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(SupportTicket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    val fsErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(fsErr, OperationType.LIST, "support_tickets")
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeAllTicketsForAdmin(): Flow<List<SupportTicket>> = flow {
+        requireUserId()
+        emitAll(
+            db.collection("support_tickets")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(SupportTicket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    val fsErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr != null) {
+                        handleFirestoreError(fsErr, OperationType.LIST, "support_tickets")
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeTicketMessages(ticketId: String, ticketOwnerId: String): Flow<List<SupportMessage>> = flow {
+        val uid = requireUserId()
+        val isAdmin = isCurrentUserAdminSync()
+        val baseQuery: Query = db.collection("support_tickets").document(ticketId).collection("messages")
+        val scopedQuery = if (isAdmin) baseQuery else baseQuery.whereEqualTo("ticketOwnerId", uid)
+        emitAll(
+            scopedQuery
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(SupportMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                }
+                .catch { error ->
+                    val fsErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr != null) {
+                        handleFirestoreError(fsErr, OperationType.LIST, "support_tickets/$ticketId/messages")
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun createSupportTicket(
+        category: SupportCategory,
+        message: String,
+        routerFamily: String,
+        routerModel: String?,
+        appVersion: String,
+        screenshotBase64: String?,
+        diagnosticSummary: String?
+    ): Result<String> {
+        var path = "support_tickets"
+        return try {
+            val uid = requireUserId()
+            val cleanMsg = message.trim()
+            require(cleanMsg.length in 4..2000) { "اكتب تفاصيل المشكلة أو الاقتراح (4 أحرف على الأقل)." }
+            val validFamily = routerFamily.takeIf {
+                it in setOf("HUAWEI", "ZTE", "TPLINK", "NOKIA", "DLINK", "TENDA_ZYXEL", "GENERIC")
+            } ?: "GENERIC"
+
+            val docRef = db.collection("support_tickets").document()
+            path = docRef.path
+            val payload = mapOf(
+                "userId" to uid,
+                "category" to category.wireValue,
+                "message" to cleanMsg,
+                "routerFamily" to validFamily,
+                "routerModel" to routerModel?.take(80)?.ifBlank { null },
+                "appVersion" to appVersion.take(24),
+                "screenshotBase64" to screenshotBase64?.takeIf { it.isNotBlank() && it.length <= 450_000 },
+                "diagnosticSummary" to diagnosticSummary?.take(2400)?.ifBlank { null },
+                "status" to TicketStatus.NEW.wireValue,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            ).filterValues { it != null }
+            docRef.set(payload).await()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendChatMessage(
+        ticketId: String,
+        ticketOwnerId: String,
+        text: String,
+        senderRole: String, // "USER" or "ADMIN"
+        screenshotBase64: String? = null
+    ): Result<Unit> {
+        val path = "support_tickets/$ticketId/messages"
+        return try {
+            val uid = requireUserId()
+            val cleanText = text.trim()
+            require(cleanText.isNotEmpty() && cleanText.length <= 1500) { "اكتب رسالة صالحة." }
+            val role = if (senderRole == "ADMIN") "ADMIN" else "USER"
+            val msgRef = db.collection("support_tickets").document(ticketId).collection("messages").document()
+            val payload = mapOf(
+                "ticketId" to ticketId,
+                "ticketOwnerId" to ticketOwnerId,
+                "senderId" to uid,
+                "senderRole" to role,
+                "text" to cleanText,
+                "screenshotBase64" to screenshotBase64?.takeIf { it.isNotBlank() && it.length <= 450_000 },
+                "createdAt" to FieldValue.serverTimestamp()
+            ).filterValues { it != null }
+            msgRef.set(payload).await()
+            db.collection("support_tickets").document(ticketId).update(
+                mapOf("updatedAt" to FieldValue.serverTimestamp())
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateTicketStatus(
+        ticketId: String,
+        status: TicketStatus,
+        adminNote: String? = null
+    ): Result<Unit> {
+        val path = "support_tickets/$ticketId"
+        return try {
+            requireUserId()
+            val updates = mutableMapOf<String, Any>(
+                "status" to status.wireValue,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (adminNote != null) {
+                updates["adminNote"] = adminNote.trim().take(500)
+            }
+            db.collection("support_tickets").document(ticketId).update(updates).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteTicket(ticketId: String): Result<Unit> {
+        val path = "support_tickets/$ticketId"
+        return try {
+            requireUserId()
+            db.collection("support_tickets").document(ticketId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+}

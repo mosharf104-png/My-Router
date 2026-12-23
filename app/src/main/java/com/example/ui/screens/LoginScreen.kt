@@ -36,11 +36,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.analytics.AdAnalyticsRepository
+import com.example.analytics.AdBanner
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
 import com.example.router.RouterSecurityHelper
+import com.example.router.RouterSupportLevel
 import com.example.ui.theme.StatusOffline
 import com.example.ui.theme.StatusOnline
 import com.example.ui.theme.StatusWarning
@@ -50,18 +53,23 @@ import com.example.ui.theme.WEPurpleLight
 import kotlinx.coroutines.launch
 
 /**
- * Clean real Arabic Login Screen delegating authentication to the single persistent HuaweiSessionEngine.
- * Keeps the authenticated WebView session alive inside the app after login.
+ * Clean real Arabic Login Screen for الراوتر بسهولة (Vodafone, Orange, Etisalat, WE).
+ * Automatically detects the connected router family on Wi-Fi open without credentials.
  */
 @Composable
 fun LoginScreen(
     routerManager: RouterManager,
     sessionEngine: HuaweiSessionEngine,
+    adAnalyticsRepository: AdAnalyticsRepository,
+    activeBanner: AdBanner?,
     onOpenManualConsole: (String, RouterPageTarget) -> Unit,
+    onOpenSupportChat: () -> Unit,
+    onOpenAdminPanel: () -> Unit,
     onShowDebug: () -> Unit
 ) {
     val snapshot by routerManager.networkSnapshot.collectAsState()
     val detectedGateway by routerManager.gatewayIp.collectAsState()
+    val detectedRouter by routerManager.detectedRouterState.collectAsState()
     val authState by routerManager.authState.collectAsState()
     val probeResult by routerManager.probeResult.collectAsState()
 
@@ -79,6 +87,7 @@ fun LoginScreen(
 
     var pendingActionAfterPerm by remember { mutableStateOf<(() -> Unit)?>(null) }
     var permissionDeniedOnce by remember { mutableStateOf(false) }
+    var showRouterCatalog by remember { mutableStateOf(false) }
 
     val isConnecting = authState is RouterAuthState.CheckingNetwork ||
         authState is RouterAuthState.LoadingLoginPage ||
@@ -138,6 +147,16 @@ fun LoginScreen(
     LaunchedEffect(detectedGateway) {
         if (!isConnecting && gatewayInput.isBlank()) {
             gatewayInput = detectedGateway
+        }
+    }
+
+    // Automatically detect router family & model as soon as the app opens on Wi-Fi
+    LaunchedEffect(snapshot.isWifiConnected, snapshot.gatewayIp, snapshot.hasLocalNetworkPermission) {
+        if (snapshot.isWifiConnected && snapshot.hasLocalNetworkPermission) {
+            val result = routerManager.autoDetectRouter(force = false)
+            if (!saved.rememberEnabled && usernameInput == "admin" && result.profile.defaultUsername != "admin") {
+                usernameInput = result.profile.defaultUsername
+            }
         }
     }
 
@@ -210,13 +229,13 @@ fun LoginScreen(
                         )
                     }
                     Text(
-                        text = "راوتر وي",
+                        text = "الراوتر بسهولة",
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.ExtraBold,
                         color = Color.White
                     )
                     Text(
-                        text = "تحكم مباشر من داخل التطبيق في Huawei DN8245V-56 • v2.11",
+                        text = "WE • Vodafone • Orange • Etisalat • v2.12",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.88f),
                         textAlign = TextAlign.Center
@@ -277,6 +296,118 @@ fun LoginScreen(
                         }
                     }
                 }
+            }
+
+            // Auto-Detected Router Family Card
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 560.dp)
+                    .testTag("detected_router_card"),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column {
+                                Text(
+                                    text = "${detectedRouter.profile.brand} ${detectedRouter.profile.model}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "${detectedRouter.profile.category} • ${detectedRouter.detectedIsp ?: detectedRouter.profile.ispHint} • ${detectedRouter.confidenceLabelAr}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (detectedRouter.isScanning) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            val badgeColor = when (detectedRouter.profile.supportLevel) {
+                                RouterSupportLevel.FULL_NATIVE -> StatusOnline
+                                RouterSupportLevel.SMART_ADAPTER -> MaterialTheme.colorScheme.primary
+                                RouterSupportLevel.UNIVERSAL_WEB -> StatusWarning
+                            }
+                            Surface(
+                                color = badgeColor.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = detectedRouter.profile.supportLevel.labelAr,
+                                    color = badgeColor,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                ensureLocalNetworkPermissionThen {
+                                    coroutineScope.launch {
+                                        routerManager.clearManualRouterOverride()
+                                        val res = routerManager.autoDetectRouter(force = true)
+                                        gatewayInput = routerManager.gatewayIp.value
+                                        if (!saved.rememberEnabled) {
+                                            usernameInput = res.profile.defaultUsername
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !detectedRouter.isScanning,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("redetect_router_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("فحص تلقائي", maxLines = 1, softWrap = false)
+                        }
+                        FilledTonalButton(
+                            onClick = { showRouterCatalog = true },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("open_router_catalog_button"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.List, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("كل الرواترات", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+
+            // Optional Direct Advertiser Banner (when enabled by owner)
+            if (activeBanner != null) {
+                DirectAdBanner(
+                    banner = activeBanner,
+                    repository = adAnalyticsRepository,
+                    modifier = Modifier.widthIn(max = 560.dp)
+                )
             }
 
             // Real Login Form Card
@@ -620,21 +751,57 @@ fun LoginScreen(
                         Text("أين أجد بيانات الدخول؟", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     }
                     Text(
-                        text = "اسم المستخدم (عادةً admin) وكلمة مرور صفحة الراوتر مطبوعان خلف جهاز Huawei DN8245V-56. تُحفظ البيانات مشفرة داخل هاتفك فقط.",
+                        text = detectedRouter.profile.loginHintAr,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            TextButton(
-                onClick = onShowDebug,
-                modifier = Modifier.heightIn(min = 48.dp).testTag("login_debug_button")
+            Row(
+                modifier = Modifier.fillMaxWidth().widthIn(max = 560.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                OutlinedButton(
+                    onClick = onOpenSupportChat,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("login_support_chat_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.SupportAgent, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("الدعم والاقتراحات", maxLines = 1, softWrap = false)
+                }
+                TextButton(
+                    onClick = onShowDebug,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("login_debug_button")
+                ) {
+                    Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("التشخيص", maxLines = 1, softWrap = false)
+                }
+            }
+
+            TextButton(
+                onClick = onOpenAdminPanel,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("login_admin_panel_button")
+            ) {
+                Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("تفاصيل التشخيص والاتصال")
+                Text("لوحة الإدارة والإعلانات", style = MaterialTheme.typography.labelMedium)
             }
         }
+    }
+
+    if (showRouterCatalog) {
+        RouterCatalogDialog(
+            selectedProfileId = detectedRouter.profile.id,
+            onSelectProfile = { profile ->
+                routerManager.selectRouterProfile(profile, saveOverride = true)
+                if (gatewayInput.isBlank()) gatewayInput = profile.defaultGatewayIp
+                if (!saved.rememberEnabled) usernameInput = profile.defaultUsername
+                showRouterCatalog = false
+            },
+            onDismiss = { showRouterCatalog = false }
+        )
     }
 }

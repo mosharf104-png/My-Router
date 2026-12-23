@@ -116,13 +116,87 @@ class RouterManager(private val context: Context) {
     private val _parentalControlStatus = MutableStateFlow(ParentalControlProbeState())
     val parentalControlStatus: StateFlow<ParentalControlProbeState> = _parentalControlStatus.asStateFlow()
 
+    private val routerProfilePrefs = context.getSharedPreferences("router_profile_prefs", Context.MODE_PRIVATE)
+    private val _detectedRouterState = MutableStateFlow(
+        run {
+            val savedId = routerProfilePrefs.getString("selected_profile_id", null)
+            val savedProfile = if (savedId != null) RouterCatalog.findById(savedId) else RouterCatalog.DEFAULT_PROFILE
+            DetectedRouterState(
+                isManualOverride = savedId != null,
+                profile = savedProfile,
+                confidenceLabelAr = if (savedId != null) "محدد يدويًا" else "جارِ التحديد تلقائيًا"
+            )
+        }
+    )
+    val detectedRouterState: StateFlow<DetectedRouterState> = _detectedRouterState.asStateFlow()
+
     private var wifiNetwork: Network? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
-        logMessage("تم تهيئة محرك الاتصال الحقيقي لراوتر Huawei DN8245V-56")
+        logMessage("تم تهيئة محرك الاتصال الذكي لتطبيق الراوتر بسهولة (WE / Vodafone / Orange / Etisalat)")
         refreshLocalNetworkSnapshot()
         registerNetworkObserver()
+    }
+
+    suspend fun autoDetectRouter(force: Boolean = false): DetectedRouterState {
+        val current = _detectedRouterState.value
+        if (!force && current.isManualOverride) return current
+        val snap = refreshLocalNetworkSnapshot()
+        if (!snap.isWifiConnected || !snap.hasLocalNetworkPermission) {
+            return current
+        }
+        _detectedRouterState.value = current.copy(isScanning = true)
+        val detected = RouterAutoDetector.detect(snap.gatewayIp, wifiNetwork)
+        val latest = _detectedRouterState.value
+        if (!force && latest.isManualOverride) return latest
+        _detectedRouterState.value = detected
+        logMessage(
+            "اكتشاف الراوتر: ${detected.profile.brand} ${detected.profile.model}" +
+                (detected.detectedIsp?.let { " ($it)" } ?: "") +
+                " • ${detected.confidenceLabelAr}"
+        )
+        return detected
+    }
+
+    fun selectRouterProfile(profile: RouterProfile, saveOverride: Boolean = true) {
+        if (saveOverride) {
+            routerProfilePrefs.edit().putString("selected_profile_id", profile.id).apply()
+        }
+        _detectedRouterState.value = DetectedRouterState(
+            isScanning = false,
+            isDetected = true,
+            isManualOverride = saveOverride,
+            profile = profile,
+            detectedIsp = profile.ispHint.substringBefore(" /"),
+            confidenceLabelAr = if (saveOverride) "محدد يدويًا" else "تلقائي"
+        )
+        logMessage("تم اختيار نوع الراوتر: ${profile.brand} ${profile.model}")
+    }
+
+    fun clearManualRouterOverride() {
+        routerProfilePrefs.edit().remove("selected_profile_id").apply()
+        _detectedRouterState.value = _detectedRouterState.value.copy(isManualOverride = false)
+    }
+
+    fun refineDetectedRouterFromModel(rawModel: String?) {
+        val model = rawModel?.trim().orEmpty()
+        if (model.isBlank()) return
+        val current = _detectedRouterState.value
+        if (current.isManualOverride) return
+        val (matched, isp) = RouterCatalog.matchSignature(
+            title = model,
+            bodySnippet = model,
+            gatewayIp = _gatewayIp.value
+        )
+        if (matched.family != RouterFamily.GENERIC) {
+            _detectedRouterState.value = current.copy(
+                isDetected = true,
+                profile = matched,
+                detectedIsp = isp ?: current.detectedIsp,
+                confidenceLabelAr = "مؤكد من صفحة الراوتر"
+            )
+        }
     }
 
     private fun timestampNow(): String =
@@ -663,6 +737,7 @@ class RouterManager(private val context: Context) {
                 extractionNote = "تم فحص $docsScanned صفحة و$rowsScanned صف بيانات من جلسة الراوتر"
             )
             _liveRouterInfo.value = updatedInfo
+            refineDetectedRouterFromModel(updatedInfo.routerModel)
 
             val devsArray = obj.optJSONArray("devices")
             val isDevicesPage = obj.optBoolean("isDevicesPage", false)

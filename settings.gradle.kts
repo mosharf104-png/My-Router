@@ -20,6 +20,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "WE Router Control"
+rootProject.name = "AlRouter Bsohola"
 
 include(":app")

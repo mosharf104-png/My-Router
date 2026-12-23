@@ -20,17 +20,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
+import androidx.credentials.CredentialManager
+import com.example.analytics.AdAnalyticsRepository
+import com.example.analytics.AdBanner
+import com.example.analytics.GoogleAuthHelper
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterAppViewModel
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
+import com.example.ui.screens.AdsAdminDialog
 import com.example.ui.screens.DebugTraceModal
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.MainScreen
 import com.example.ui.screens.RouterWebViewDialog
+import com.example.ui.screens.SupportChatDialog
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StatusWarning
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -39,6 +48,7 @@ class MainActivity : ComponentActivity() {
     }
     private val routerManager: RouterManager get() = appViewModel.routerManager
     private val sessionEngine: HuaweiSessionEngine get() = appViewModel.sessionEngine
+    private val adAnalyticsRepository: AdAnalyticsRepository get() = appViewModel.adAnalyticsRepository
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,23 +62,61 @@ class MainActivity : ComponentActivity() {
                     Surface(modifier = Modifier.fillMaxSize()) {
                         val authState by routerManager.authState.collectAsState()
                         val pendingSslPrompt by sessionEngine.pendingSslPrompt.collectAsState()
+                        val detectedRouter by routerManager.detectedRouterState.collectAsState()
+                        val activeBanner by adAnalyticsRepository.observeActiveBanner()
+                            .collectAsState(initial = null)
                         val coroutineScope = rememberCoroutineScope()
+                        val credentialManager = remember { CredentialManager.create(this@MainActivity) }
+
+                        LaunchedEffect(Unit) {
+                            GoogleAuthHelper.attemptAutoSignIn(
+                                context = this@MainActivity,
+                                credentialManager = credentialManager,
+                                scope = coroutineScope,
+                                onAuthSuccess = {
+                                    coroutineScope.launch {
+                                        adAnalyticsRepository.recordPresence(
+                                            routerFamily = detectedRouter.profile.family.name,
+                                            routerModel = detectedRouter.profile.model,
+                                            appVersion = BuildConfig.VERSION_NAME
+                                        )
+                                    }
+                                },
+                                onUnauthenticated = {}
+                            )
+                        }
+
+                        LaunchedEffect(detectedRouter.profile.id) {
+                            if (Firebase.auth.currentUser != null) {
+                                adAnalyticsRepository.recordPresence(
+                                    routerFamily = detectedRouter.profile.family.name,
+                                    routerModel = detectedRouter.profile.model,
+                                    appVersion = BuildConfig.VERSION_NAME
+                                )
+                            }
+                        }
 
                         var activeConsoleRequest by remember {
                             mutableStateOf<Pair<String?, RouterPageTarget>?>(null)
                         }
                         var showDebugTrace by remember { mutableStateOf(false) }
+                        var showSupportChat by remember { mutableStateOf(false) }
+                        var showAdminPanel by remember { mutableStateOf(false) }
 
                         if (authState is RouterAuthState.Authenticated) {
                             MainScreen(
                                 routerManager = routerManager,
                                 sessionEngine = sessionEngine,
+                                adAnalyticsRepository = adAnalyticsRepository,
+                                activeBanner = activeBanner,
                                 onOpenFallbackPage = { target ->
                                     activeConsoleRequest = Pair(
                                         routerManager.activeBaseUrl.value,
                                         target
                                     )
                                 },
+                                onOpenSupportChat = { showSupportChat = true },
+                                onOpenAdminPanel = { showAdminPanel = true },
                                 onShowDebug = { showDebugTrace = true },
                                 onLogout = { clearCreds ->
                                     activeConsoleRequest = null
@@ -79,9 +127,13 @@ class MainActivity : ComponentActivity() {
                             LoginScreen(
                                 routerManager = routerManager,
                                 sessionEngine = sessionEngine,
+                                adAnalyticsRepository = adAnalyticsRepository,
+                                activeBanner = activeBanner,
                                 onOpenManualConsole = { baseUrl, target ->
                                     activeConsoleRequest = Pair(baseUrl, target)
                                 },
+                                onOpenSupportChat = { showSupportChat = true },
+                                onOpenAdminPanel = { showAdminPanel = true },
                                 onShowDebug = { showDebugTrace = true }
                             )
                         }
@@ -106,7 +158,7 @@ class MainActivity : ComponentActivity() {
                                 text = {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Text(
-                                            text = "راوتر Huawei DN8245V-56 على العنوان ${sslPrompt.host} يستخدم شهادة HTTPS محلية:",
+                                            text = "الراوتر ${detectedRouter.profile.brand} ${detectedRouter.profile.model} على العنوان ${sslPrompt.host} يستخدم شهادة HTTPS محلية:",
                                             style = MaterialTheme.typography.bodyMedium
                                         )
                                         Surface(
@@ -174,6 +226,21 @@ class MainActivity : ComponentActivity() {
                             DebugTraceModal(
                                 routerManager = routerManager,
                                 onDismiss = { showDebugTrace = false }
+                            )
+                        }
+
+                        if (showSupportChat) {
+                            SupportChatDialog(
+                                routerManager = routerManager,
+                                repository = adAnalyticsRepository,
+                                onDismiss = { showSupportChat = false }
+                            )
+                        }
+
+                        if (showAdminPanel) {
+                            AdsAdminDialog(
+                                repository = adAnalyticsRepository,
+                                onDismiss = { showAdminPanel = false }
                             )
                         }
                     }
