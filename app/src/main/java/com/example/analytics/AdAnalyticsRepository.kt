@@ -1,9 +1,12 @@
 package com.example.analytics
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
@@ -16,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
@@ -32,37 +36,89 @@ import java.util.TimeZone
  *
  * ALWAYS uses R.string.firestore_database_id — never parameterless getInstance().
  */
-class AdAnalyticsRepository(private val db: FirebaseFirestore) {
+class AdAnalyticsRepository private constructor(
+    private val db: FirebaseFirestore?,
+    private val auth: FirebaseAuth?
+) {
 
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+    constructor(db: FirebaseFirestore) : this(
+        db = db,
+        auth = try {
+            Firebase.auth
+        } catch (_: Exception) {
+            null
+        }
     )
 
-    private val auth = Firebase.auth
+    constructor(context: Context) : this(
+        db = createSafeFirestore(context),
+        auth = createSafeAuth(context)
+    )
+
+    val isAvailable: Boolean
+        get() = db != null && auth != null
+
+    val isSignedIn: Boolean
+        get() = try {
+            auth?.currentUser != null
+        } catch (_: Exception) {
+            false
+        }
 
     companion object {
         const val ACTIVE_BANNER_ID = "current"
         const val SUPPORT_CONFIG_ID = "support"
         private const val ONLINE_WINDOW_MS = 5 * 60 * 1000L
         private const val OWNER_ADMIN_EMAIL = "mosharf104@gmail.com"
+        private const val UNAVAILABLE_MSG = "الخدمات السحابية غير مفعّلة في هذه النسخة (يلزم ملف google-services.json)."
+
+        private fun createSafeFirestore(context: Context): FirebaseFirestore? {
+            val appCtx = context.applicationContext
+            return try {
+                if (FirebaseApp.getApps(appCtx).isEmpty()) {
+                    FirebaseApp.initializeApp(appCtx)
+                }
+                if (FirebaseApp.getApps(appCtx).isEmpty()) {
+                    Log.w("AdAnalyticsRepo", "FirebaseApp not initialized; cloud features disabled for this build.")
+                    return null
+                }
+                FirebaseFirestore.getInstance(appCtx.getString(R.string.firestore_database_id))
+            } catch (e: Exception) {
+                Log.w("AdAnalyticsRepo", "FirebaseFirestore unavailable: ${e.message}")
+                null
+            }
+        }
+
+        private fun createSafeAuth(context: Context): FirebaseAuth? {
+            val appCtx = context.applicationContext
+            return try {
+                if (FirebaseApp.getApps(appCtx).isEmpty()) return null
+                Firebase.auth
+            } catch (e: Exception) {
+                Log.w("AdAnalyticsRepo", "FirebaseAuth unavailable: ${e.message}")
+                null
+            }
+        }
     }
 
+    private fun <T> unavailableFailure(): Result<T> =
+        Result.failure(IllegalStateException(UNAVAILABLE_MSG))
+
     private fun requireUserId(): String =
-        auth.currentUser?.uid
+        auth?.currentUser?.uid
             ?: throw IllegalStateException("يرجى تسجيل الدخول بحساب Google أولًا.")
 
     fun isCurrentUserAdminSync(): Boolean {
-        val user = auth.currentUser ?: return false
+        val user = auth?.currentUser ?: return false
         return user.email.equals(OWNER_ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified
     }
 
     suspend fun checkIsAdmin(): Boolean {
-        val user = auth.currentUser ?: return false
+        val firestore = db ?: return false
+        val user = auth?.currentUser ?: return false
         if (isCurrentUserAdminSync()) return true
         return try {
-            val doc = db.collection("admins").document(user.uid).get().await()
+            val doc = firestore.collection("admins").document(user.uid).get().await()
             doc.exists()
         } catch (e: CancellationException) {
             throw e
@@ -85,8 +141,9 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
 
     // === 1. PUBLIC NON-PII DIRECT AD BANNER & SUPPORT CONFIG ===
 
-    fun observeActiveBanner(): Flow<AdBanner?> =
-        db.collection("ad_banners").document(ACTIVE_BANNER_ID)
+    fun observeActiveBanner(): Flow<AdBanner?> {
+        val firestore = db ?: return flowOf(null)
+        return firestore.collection("ad_banners").document(ACTIVE_BANNER_ID)
             .snapshots()
             .map { snap ->
                 val banner = snap.toObject(AdBanner::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -102,10 +159,12 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
                 }
                 emit(null)
             }
+    }
 
     suspend fun fetchSupportConfig(): SupportConfig? {
+        val firestore = db ?: return null
         return try {
-            val snap = db.collection("app_config").document(SUPPORT_CONFIG_ID).get().await()
+            val snap = firestore.collection("app_config").document(SUPPORT_CONFIG_ID).get().await()
             snap.toObject(SupportConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
         } catch (e: CancellationException) {
             throw e
@@ -121,13 +180,14 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
         routerModel: String?,
         appVersion: String
     ): Result<Unit> {
-        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val firestore = db ?: return Result.success(Unit)
+        val uid = auth?.currentUser?.uid ?: return Result.success(Unit)
         val path = "app_users/$uid"
         return try {
             val validFamily = routerFamily.takeIf {
                 it in setOf("HUAWEI", "ZTE", "TPLINK", "NOKIA", "DLINK", "TENDA_ZYXEL", "GENERIC")
             } ?: "GENERIC"
-            val docRef = db.collection("app_users").document(uid)
+            val docRef = firestore.collection("app_users").document(uid)
             val snap = docRef.get().await()
             val modelClean = routerModel?.take(80).orEmpty()
             if (!snap.exists()) {
@@ -165,11 +225,12 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     // === 3. DEDUPLICATED BANNER IMPRESSIONS, UNIQUE VIEWERS & CLICKS ===
 
     suspend fun recordBannerImpression(bannerId: String): Result<Unit> {
-        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val firestore = db ?: return Result.success(Unit)
+        val uid = auth?.currentUser?.uid ?: return Result.success(Unit)
         if (bannerId.isBlank()) return Result.success(Unit)
         val path = "ad_banners/$bannerId/viewers/$uid"
         return try {
-            val docRef = db.collection("ad_banners").document(bannerId).collection("viewers").document(uid)
+            val docRef = firestore.collection("ad_banners").document(bannerId).collection("viewers").document(uid)
             val snap = docRef.get().await()
             if (!snap.exists()) {
                 docRef.set(
@@ -201,11 +262,12 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun recordBannerClick(bannerId: String): Result<Unit> {
-        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val firestore = db ?: return Result.success(Unit)
+        val uid = auth?.currentUser?.uid ?: return Result.success(Unit)
         if (bannerId.isBlank()) return Result.success(Unit)
         val path = "ad_banners/$bannerId/viewers/$uid"
         return try {
-            val docRef = db.collection("ad_banners").document(bannerId).collection("viewers").document(uid)
+            val docRef = firestore.collection("ad_banners").document(bannerId).collection("viewers").document(uid)
             val snap = docRef.get().await()
             if (!snap.exists()) {
                 docRef.set(
@@ -247,6 +309,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
         ctaLabel: String,
         active: Boolean
     ): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
         val path = "ad_banners/$ACTIVE_BANNER_ID"
         return try {
             val uid = requireUserId()
@@ -257,7 +320,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
             require(cleanImg.isEmpty() || cleanImg.startsWith("https://")) { "رابط الصورة يجب أن يبدأ بـ https://" }
             require(cleanUrl.isEmpty() || cleanUrl.startsWith("https://")) { "رابط الإعلان يجب أن يبدأ بـ https://" }
 
-            val docRef = db.collection("ad_banners").document(ACTIVE_BANNER_ID)
+            val docRef = firestore.collection("ad_banners").document(ACTIVE_BANNER_ID)
             val payload = mapOf(
                 "title" to cleanTitle,
                 "description" to description.trim().take(300),
@@ -284,6 +347,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun saveSupportConfig(whatsappEnabled: Boolean, whatsappNumber: String): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
         val path = "app_config/$SUPPORT_CONFIG_ID"
         return try {
             val uid = requireUserId()
@@ -291,7 +355,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
             if (whatsappEnabled && digits.length !in 8..16) {
                 error("أدخل رقم واتساب صحيح بالصيغة الدولية (مثال: 201012345678)")
             }
-            val docRef = db.collection("app_config").document(SUPPORT_CONFIG_ID)
+            val docRef = firestore.collection("app_config").document(SUPPORT_CONFIG_ID)
             val payload = mapOf(
                 "whatsappEnabled" to whatsappEnabled,
                 "whatsappNumber" to digits,
@@ -310,11 +374,12 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun fetchOwnerAnalytics(): Result<OwnerAnalyticsSummary> {
+        val firestore = db ?: return unavailableFailure()
         return try {
             requireUserId()
-            val usersSnap = db.collection("app_users").get().await()
-            val viewersSnap = db.collection("ad_banners").document(ACTIVE_BANNER_ID).collection("viewers").get().await()
-            val ticketsSnap = db.collection("support_tickets").get().await()
+            val usersSnap = firestore.collection("app_users").get().await()
+            val viewersSnap = firestore.collection("ad_banners").document(ACTIVE_BANNER_ID).collection("viewers").get().await()
+            val ticketsSnap = firestore.collection("support_tickets").get().await()
 
             val nowMs = System.currentTimeMillis()
             val today = utcDayKey()
@@ -368,9 +433,10 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     // === 5. INTERNAL TWO-WAY SUPPORT CHAT & TICKETS (OWNER EMAIL NEVER EXPOSED) ===
 
     fun observeMyTickets(): Flow<List<SupportTicket>> = flow {
+        val firestore = db ?: return@flow emit(emptyList())
         val uid = requireUserId()
         emitAll(
-            db.collection("support_tickets")
+            firestore.collection("support_tickets")
                 .whereEqualTo("userId", uid)
                 .snapshots()
                 .map { snap ->
@@ -382,7 +448,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (fsErr == null && error is CancellationException) throw error
-                    if (fsErr != null && auth.currentUser?.uid == uid) {
+                    if (fsErr != null && auth?.currentUser?.uid == uid) {
                         handleFirestoreError(fsErr, OperationType.LIST, "support_tickets")
                     }
                     throw error
@@ -391,9 +457,10 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     }
 
     fun observeAllTicketsForAdmin(): Flow<List<SupportTicket>> = flow {
+        val firestore = db ?: return@flow emit(emptyList())
         requireUserId()
         emitAll(
-            db.collection("support_tickets")
+            firestore.collection("support_tickets")
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(SupportTicket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -413,9 +480,10 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     }
 
     fun observeTicketMessages(ticketId: String, ticketOwnerId: String): Flow<List<SupportMessage>> = flow {
+        val firestore = db ?: return@flow emit(emptyList())
         val uid = requireUserId()
         val isAdmin = isCurrentUserAdminSync()
-        val baseQuery: Query = db.collection("support_tickets").document(ticketId).collection("messages")
+        val baseQuery: Query = firestore.collection("support_tickets").document(ticketId).collection("messages")
         val scopedQuery = if (isAdmin) baseQuery else baseQuery.whereEqualTo("ticketOwnerId", uid)
         emitAll(
             scopedQuery
@@ -446,6 +514,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
         screenshotBase64: String?,
         diagnosticSummary: String?
     ): Result<String> {
+        val firestore = db ?: return unavailableFailure()
         var path = "support_tickets"
         return try {
             val uid = requireUserId()
@@ -455,7 +524,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
                 it in setOf("HUAWEI", "ZTE", "TPLINK", "NOKIA", "DLINK", "TENDA_ZYXEL", "GENERIC")
             } ?: "GENERIC"
 
-            val docRef = db.collection("support_tickets").document()
+            val docRef = firestore.collection("support_tickets").document()
             path = docRef.path
             val payload = mapOf(
                 "userId" to uid,
@@ -487,13 +556,14 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
         senderRole: String, // "USER" or "ADMIN"
         screenshotBase64: String? = null
     ): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
         val path = "support_tickets/$ticketId/messages"
         return try {
             val uid = requireUserId()
             val cleanText = text.trim()
             require(cleanText.isNotEmpty() && cleanText.length <= 1500) { "اكتب رسالة صالحة." }
             val role = if (senderRole == "ADMIN") "ADMIN" else "USER"
-            val msgRef = db.collection("support_tickets").document(ticketId).collection("messages").document()
+            val msgRef = firestore.collection("support_tickets").document(ticketId).collection("messages").document()
             val payload = mapOf(
                 "ticketId" to ticketId,
                 "ticketOwnerId" to ticketOwnerId,
@@ -504,7 +574,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
                 "createdAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null }
             msgRef.set(payload).await()
-            db.collection("support_tickets").document(ticketId).update(
+            firestore.collection("support_tickets").document(ticketId).update(
                 mapOf("updatedAt" to FieldValue.serverTimestamp())
             ).await()
             Result.success(Unit)
@@ -521,6 +591,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
         status: TicketStatus,
         adminNote: String? = null
     ): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
         val path = "support_tickets/$ticketId"
         return try {
             requireUserId()
@@ -531,7 +602,7 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
             if (adminNote != null) {
                 updates["adminNote"] = adminNote.trim().take(500)
             }
-            db.collection("support_tickets").document(ticketId).update(updates).await()
+            firestore.collection("support_tickets").document(ticketId).update(updates).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -542,10 +613,11 @@ class AdAnalyticsRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun deleteTicket(ticketId: String): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
         val path = "support_tickets/$ticketId"
         return try {
             requireUserId()
-            db.collection("support_tickets").document(ticketId).delete().await()
+            firestore.collection("support_tickets").document(ticketId).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

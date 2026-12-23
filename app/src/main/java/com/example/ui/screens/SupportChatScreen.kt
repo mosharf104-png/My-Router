@@ -68,13 +68,24 @@ fun SupportChatDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember { CredentialManager.create(context) }
+    val credentialManager = remember {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
+    val firebaseAvailable = repository.isAvailable
 
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth -> currentUser = auth.currentUser }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    var currentUser by remember {
+        mutableStateOf(
+            if (firebaseAvailable) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+        )
+    }
+    DisposableEffect(firebaseAvailable) {
+        if (!firebaseAvailable) {
+            onDispose { }
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth -> currentUser = auth.currentUser }
+            Firebase.auth.addAuthStateListener(listener)
+            onDispose { Firebase.auth.removeAuthStateListener(listener) }
+        }
     }
 
     val detectedRouter by routerManager.detectedRouterState.collectAsState()
@@ -150,7 +161,35 @@ fun SupportChatDialog(
 
                 val waEnabled = supportConfig?.whatsappEnabled == true && !supportConfig?.whatsappNumber.isNullOrBlank()
 
-                if (currentUser == null) {
+                if (!firebaseAvailable) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            Icons.Default.CloudOff,
+                            contentDescription = null,
+                            tint = StatusWarning,
+                            modifier = Modifier.size(56.dp)
+                        )
+                        Text(
+                            text = "خدمة الدعم السحابي غير مفعّلة",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "هذه النسخة بُنيت بدون ملف إعداد Firebase (google-services.json)، لكن كل ميزات الاتصال والتحكم في الراوتر تعمل بشكل طبيعي.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(onClick = onDismiss, shape = RoundedCornerShape(12.dp)) {
+                            Text("حسنًا")
+                        }
+                    }
+                } else if (currentUser == null) {
                     // Friendly Google Sign-In prompt OR optional WhatsApp shortcut
                     Column(
                         modifier = Modifier
@@ -192,15 +231,19 @@ fun SupportChatDialog(
                         }
                         Button(
                             onClick = {
+                                val cm = credentialManager ?: run {
+                                    authError = "تعذر تشغيل خدمات Google على هذا الجهاز."
+                                    return@Button
+                                }
                                 authLoading = true
                                 authError = null
                                 GoogleAuthHelper.onGoogleSignInClicked(
                                     context = context,
-                                    credentialManager = credentialManager,
+                                    credentialManager = cm,
                                     scope = scope,
                                     onAuthSuccess = {
                                         authLoading = false
-                                        currentUser = Firebase.auth.currentUser
+                                        currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
                                     },
                                     onAuthError = { msg ->
                                         authLoading = false
@@ -526,7 +569,7 @@ private fun NewSupportTicketForm(
                         onCreated(
                             SupportTicket(
                                 id = newId,
-                                userId = Firebase.auth.currentUser?.uid.orEmpty(),
+                                userId = runCatching { Firebase.auth.currentUser?.uid }.getOrNull().orEmpty(),
                                 category = category.wireValue,
                                 message = message.trim(),
                                 routerFamily = detected.profile.family.name,

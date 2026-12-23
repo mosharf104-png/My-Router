@@ -37,8 +37,6 @@ import com.example.ui.screens.RouterWebViewDialog
 import com.example.ui.screens.SupportChatDialog
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StatusWarning
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -66,28 +64,32 @@ class MainActivity : ComponentActivity() {
                         val activeBanner by adAnalyticsRepository.observeActiveBanner()
                             .collectAsState(initial = null)
                         val coroutineScope = rememberCoroutineScope()
-                        val credentialManager = remember { CredentialManager.create(this@MainActivity) }
+                        val credentialManager = remember {
+                            runCatching { CredentialManager.create(this@MainActivity) }.getOrNull()
+                        }
 
                         LaunchedEffect(Unit) {
-                            GoogleAuthHelper.attemptAutoSignIn(
-                                context = this@MainActivity,
-                                credentialManager = credentialManager,
-                                scope = coroutineScope,
-                                onAuthSuccess = {
-                                    coroutineScope.launch {
-                                        adAnalyticsRepository.recordPresence(
-                                            routerFamily = detectedRouter.profile.family.name,
-                                            routerModel = detectedRouter.profile.model,
-                                            appVersion = BuildConfig.VERSION_NAME
-                                        )
-                                    }
-                                },
-                                onUnauthenticated = {}
-                            )
+                            if (adAnalyticsRepository.isAvailable && credentialManager != null) {
+                                GoogleAuthHelper.attemptAutoSignIn(
+                                    context = this@MainActivity,
+                                    credentialManager = credentialManager,
+                                    scope = coroutineScope,
+                                    onAuthSuccess = {
+                                        coroutineScope.launch {
+                                            adAnalyticsRepository.recordPresence(
+                                                routerFamily = detectedRouter.profile.family.name,
+                                                routerModel = detectedRouter.profile.model,
+                                                appVersion = BuildConfig.VERSION_NAME
+                                            )
+                                        }
+                                    },
+                                    onUnauthenticated = {}
+                                )
+                            }
                         }
 
                         LaunchedEffect(detectedRouter.profile.id) {
-                            if (Firebase.auth.currentUser != null) {
+                            if (adAnalyticsRepository.isSignedIn) {
                                 adAnalyticsRepository.recordPresence(
                                     routerFamily = detectedRouter.profile.family.name,
                                     routerModel = detectedRouter.profile.model,

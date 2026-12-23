@@ -57,18 +57,29 @@ fun AdsAdminDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember { CredentialManager.create(context) }
+    val credentialManager = remember {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
+    val firebaseAvailable = repository.isAvailable
 
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    var currentUser by remember {
+        mutableStateOf(
+            if (firebaseAvailable) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+        )
+    }
     var isAdmin by remember { mutableStateOf(false) }
     var checkingAdmin by remember { mutableStateOf(false) }
     var authLoading by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth -> currentUser = auth.currentUser }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    DisposableEffect(firebaseAvailable) {
+        if (!firebaseAvailable) {
+            onDispose { }
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth -> currentUser = auth.currentUser }
+            Firebase.auth.addAuthStateListener(listener)
+            onDispose { Firebase.auth.removeAuthStateListener(listener) }
+        }
     }
 
     LaunchedEffect(currentUser?.uid) {
@@ -121,7 +132,7 @@ fun AdsAdminDialog(
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
-                    if (currentUser != null) {
+                    if (currentUser != null && credentialManager != null) {
                         IconButton(
                             onClick = {
                                 GoogleAuthHelper.signOut(credentialManager, scope) {
@@ -140,6 +151,36 @@ fun AdsAdminDialog(
                 HorizontalDivider()
 
                 when {
+                    !firebaseAvailable -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                Icons.Default.CloudOff,
+                                contentDescription = null,
+                                tint = StatusWarning,
+                                modifier = Modifier.size(56.dp)
+                            )
+                            Text(
+                                text = "لوحة الإدارة غير مفعّلة في هذه النسخة",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "تم بناء التطبيق بدون ملف إعداد Firebase (google-services.json). أضفه كسر GOOGLE_SERVICES_JSON على GitHub لتفعيل الإدارة والإعلانات والدعم.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(onClick = onDismiss, shape = RoundedCornerShape(12.dp)) {
+                                Text("حسنًا")
+                            }
+                        }
+                    }
+
                     currentUser == null -> {
                         Column(
                             modifier = Modifier
@@ -169,15 +210,19 @@ fun AdsAdminDialog(
                             }
                             Button(
                                 onClick = {
+                                    val cm = credentialManager ?: run {
+                                        authError = "تعذر تشغيل خدمات Google على هذا الجهاز."
+                                        return@Button
+                                    }
                                     authLoading = true
                                     authError = null
                                     GoogleAuthHelper.onGoogleSignInClicked(
                                         context = context,
-                                        credentialManager = credentialManager,
+                                        credentialManager = cm,
                                         scope = scope,
                                         onAuthSuccess = {
                                             authLoading = false
-                                            currentUser = Firebase.auth.currentUser
+                                            currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
                                         },
                                         onAuthError = { msg ->
                                             authLoading = false

@@ -235,7 +235,7 @@ fun LoginScreen(
                         color = Color.White
                     )
                     Text(
-                        text = "WE • Vodafone • Orange • Etisalat • v2.12",
+                        text = "WE • Vodafone • Orange • Etisalat • v2.13",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.88f),
                         textAlign = TextAlign.Center

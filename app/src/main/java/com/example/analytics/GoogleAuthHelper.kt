@@ -15,6 +15,7 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
@@ -39,6 +40,16 @@ tailrec fun Context?.findActivity(): Activity? = when (this) {
  */
 object GoogleAuthHelper {
 
+    fun isFirebaseAvailable(context: Context): Boolean = try {
+        val appCtx = context.applicationContext
+        if (FirebaseApp.getApps(appCtx).isEmpty()) {
+            FirebaseApp.initializeApp(appCtx)
+        }
+        FirebaseApp.getApps(appCtx).isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
+
     fun attemptAutoSignIn(
         context: Context,
         credentialManager: CredentialManager,
@@ -46,7 +57,16 @@ object GoogleAuthHelper {
         onAuthSuccess: () -> Unit,
         onUnauthenticated: () -> Unit
     ) {
-        if (Firebase.auth.currentUser != null) {
+        if (!isFirebaseAvailable(context)) {
+            onUnauthenticated()
+            return
+        }
+        val currentUser = try {
+            Firebase.auth.currentUser
+        } catch (_: Exception) {
+            null
+        }
+        if (currentUser != null) {
             onAuthSuccess()
             return
         }
@@ -98,6 +118,10 @@ object GoogleAuthHelper {
         onAuthError: (String) -> Unit,
         onAuthCancelled: () -> Unit = {}
     ) {
+        if (!isFirebaseAvailable(context)) {
+            onAuthError("خدمة تسجيل الدخول السحابي غير مفعّلة في هذه النسخة (يلزم ملف google-services.json).")
+            return
+        }
         val activity = context.findActivity() ?: run {
             onAuthError("تعذر فتح نافذة تسجيل الدخول بحساب Google.")
             return
@@ -150,7 +174,10 @@ object GoogleAuthHelper {
                 } catch (e: Exception) {
                     Log.w("Auth", "Failed to clear credential state: ${e.message}")
                 } finally {
-                    Firebase.auth.signOut()
+                    try {
+                        Firebase.auth.signOut()
+                    } catch (_: Exception) {
+                    }
                     onSignOutComplete()
                 }
             }
