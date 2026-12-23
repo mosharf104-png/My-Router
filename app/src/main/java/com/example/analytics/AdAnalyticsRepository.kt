@@ -142,13 +142,15 @@ class AdAnalyticsRepository private constructor(
 
     // === 1. PUBLIC NON-PII DIRECT AD BANNER & SUPPORT CONFIG ===
 
-    fun observeActiveBanner(): Flow<AdBanner?> {
-        val firestore = db ?: return flowOf(null)
-        return firestore.collection("ad_banners").document(ACTIVE_BANNER_ID)
+    fun observeActiveBanners(): Flow<List<AdBanner>> {
+        val firestore = db ?: return flowOf(emptyList())
+        return firestore.collection("ad_banners")
+            .whereEqualTo("active", true)
             .snapshots()
             .map { snap ->
-                val banner = snap.toObject(AdBanner::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                if (banner != null && banner.active && banner.title.isNotBlank()) banner else null
+                snap.toObjects(AdBanner::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .filter { it.active && it.title.isNotBlank() }
+                    .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
             }
             .catch { error ->
                 val fsErr = generateSequence(error) { it.cause }
@@ -156,16 +158,42 @@ class AdAnalyticsRepository private constructor(
                     .firstOrNull()
                 if (fsErr == null && error is CancellationException) throw error
                 if (fsErr != null && fsErr.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    handleFirestoreError(fsErr, OperationType.GET, "ad_banners/$ACTIVE_BANNER_ID")
+                    handleFirestoreError(fsErr, OperationType.LIST, "ad_banners")
                 }
-                emit(null)
+                emit(emptyList())
             }
     }
 
-    suspend fun fetchBannerForAdmin(): AdBanner? {
+    fun observeActiveBanner(): Flow<AdBanner?> =
+        observeActiveBanners().map { it.firstOrNull() }
+
+    fun observeAllBannersForAdmin(): Flow<List<AdBanner>> = flow {
+        val firestore = db ?: return@flow emit(emptyList())
+        requireUserId()
+        emitAll(
+            firestore.collection("ad_banners")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(AdBanner::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    val fsErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsErr == null && error is CancellationException) throw error
+                    if (fsErr != null) {
+                        handleFirestoreError(fsErr, OperationType.LIST, "ad_banners")
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun fetchBannerForAdmin(bannerId: String = ACTIVE_BANNER_ID): AdBanner? {
         val firestore = db ?: return null
         return try {
-            val snap = firestore.collection("ad_banners").document(ACTIVE_BANNER_ID).get().await()
+            val snap = firestore.collection("ad_banners").document(bannerId).get().await()
             snap.toObject(AdBanner::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
         } catch (e: CancellationException) {
             throw e
@@ -346,33 +374,60 @@ class AdAnalyticsRepository private constructor(
     // === 4. OWNER ADMIN CONTROLS & REAL ANALYTICS ===
 
     suspend fun saveAdBanner(
+        bannerId: String? = null,
         title: String,
         description: String,
         imageUrl: String,
         targetUrl: String,
         ctaLabel: String,
         active: Boolean,
-        imageBase64: String = ""
-    ): Result<Unit> {
+        imageBase64: String = "",
+        mediaType: String = "IMAGE",
+        videoUrl: String = "",
+        videoBase64: String = "",
+        placement: String = "ALL_SCREENS",
+        displayHeightDp: Int = 140,
+        contentScaleMode: String = "CROP"
+    ): Result<String> {
         val firestore = db ?: return unavailableFailure()
-        val path = "ad_banners/$ACTIVE_BANNER_ID"
+        val targetId = bannerId?.takeIf { it.isNotBlank() && it.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$")) }
+            ?: "ad_${System.currentTimeMillis()}"
+        val path = "ad_banners/$targetId"
         return try {
             val uid = requireUserId()
             val cleanTitle = title.trim().take(120)
             require(cleanTitle.isNotEmpty()) { "يرجى إدخال عنوان الإعلان" }
             val cleanImg = imageUrl.trim()
+            val cleanVideoUrl = videoUrl.trim()
             val cleanUrl = targetUrl.trim()
             val cleanBase64 = imageBase64.trim()
+            val cleanVideoBase64 = videoBase64.trim()
+            val validMediaType = AdMediaType.fromWire(mediaType).wireValue
+            val validPlacement = AdPlacement.fromWire(placement).wireValue
+            val validScaleMode = AdScaleMode.fromWire(contentScaleMode).wireValue
+            val safeHeight = displayHeightDp.coerceIn(80, 320)
+
             require(cleanImg.isEmpty() || cleanImg.startsWith("https://")) { "رابط الصورة يجب أن يبدأ بـ https://" }
+            require(cleanVideoUrl.isEmpty() || cleanVideoUrl.startsWith("https://")) { "رابط الفيديو يجب أن يبدأ بـ https://" }
             require(cleanUrl.isEmpty() || cleanUrl.startsWith("https://")) { "رابط الإعلان يجب أن يبدأ بـ https://" }
             require(cleanBase64.length <= 450_000) { "حجم صورة البانر كبير جدًا بعد الضغط" }
+            require(cleanVideoBase64.length <= 700_000) { "حجم الفيديو كبير جدًا، استخدم رابط https:// مباشر" }
+            require(cleanBase64.length + cleanVideoBase64.length <= 800_000) {
+                "إجمالي حجم الوسائط يتجاوز الحد المسموح (اختر صورة أو فيديو فقط)."
+            }
 
-            val docRef = firestore.collection("ad_banners").document(ACTIVE_BANNER_ID)
+            val docRef = firestore.collection("ad_banners").document(targetId)
             val payload = mapOf(
                 "title" to cleanTitle,
                 "description" to description.trim().take(300),
+                "mediaType" to validMediaType,
                 "imageUrl" to cleanImg.take(500),
                 "imageBase64" to cleanBase64,
+                "videoUrl" to cleanVideoUrl.take(500),
+                "videoBase64" to cleanVideoBase64,
+                "placement" to validPlacement,
+                "displayHeightDp" to safeHeight,
+                "contentScaleMode" to validScaleMode,
                 "targetUrl" to cleanUrl.take(500),
                 "ctaLabel" to ctaLabel.trim().take(40),
                 "active" to active,
@@ -385,11 +440,47 @@ class AdAnalyticsRepository private constructor(
             } else {
                 docRef.set(payload).await()
             }
-            Result.success(Unit)
+            Result.success(targetId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleAdBannerActive(bannerId: String, active: Boolean): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
+        val path = "ad_banners/$bannerId"
+        return try {
+            val uid = requireUserId()
+            firestore.collection("ad_banners").document(bannerId).update(
+                mapOf(
+                    "active" to active,
+                    "updatedBy" to uid,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteAdBanner(bannerId: String): Result<Unit> {
+        val firestore = db ?: return unavailableFailure()
+        val path = "ad_banners/$bannerId"
+        return try {
+            requireUserId()
+            firestore.collection("ad_banners").document(bannerId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
         }
     }
@@ -427,7 +518,10 @@ class AdAnalyticsRepository private constructor(
         latestVersionName: String,
         message: String,
         downloadUrl: String,
-        forceUpdate: Boolean
+        forceUpdate: Boolean,
+        guidePdfName: String = "",
+        guidePdfUrl: String = "",
+        guidePdfBase64: String = ""
     ): Result<Unit> {
         val firestore = db ?: return unavailableFailure()
         val path = "app_config/$UPDATE_CONFIG_ID"
@@ -435,7 +529,11 @@ class AdAnalyticsRepository private constructor(
             val uid = requireUserId()
             require(latestVersionCode in 1..999_999) { "رقم الإصدار (Version Code) يجب أن يكون رقمًا صحيحًا أكبر من 0" }
             val cleanUrl = downloadUrl.trim()
+            val cleanPdfUrl = guidePdfUrl.trim()
+            val cleanPdfBase64 = guidePdfBase64.trim()
             require(cleanUrl.isEmpty() || cleanUrl.startsWith("https://")) { "رابط التحميل يجب أن يبدأ بـ https://" }
+            require(cleanPdfUrl.isEmpty() || cleanPdfUrl.startsWith("https://")) { "رابط ملف PDF يجب أن يبدأ بـ https://" }
+            require(cleanPdfBase64.length <= 700_000) { "حجم ملف PDF يتجاوز الحد المسموح للرفع المباشر" }
 
             val docRef = firestore.collection("app_config").document(UPDATE_CONFIG_ID)
             val payload = mapOf(
@@ -444,6 +542,9 @@ class AdAnalyticsRepository private constructor(
                 "latestVersionName" to latestVersionName.trim().take(24),
                 "message" to message.trim().take(500),
                 "downloadUrl" to cleanUrl.take(500),
+                "guidePdfName" to guidePdfName.trim().take(80),
+                "guidePdfUrl" to cleanPdfUrl.take(500),
+                "guidePdfBase64" to cleanPdfBase64,
                 "forceUpdate" to forceUpdate,
                 "updatedBy" to uid,
                 "updatedAt" to FieldValue.serverTimestamp()

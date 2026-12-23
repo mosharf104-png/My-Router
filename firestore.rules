@@ -40,8 +40,15 @@ service cloud.firestore {
     function isValidAdBanner(data) {
       return data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
              (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+             (!('mediaType' in data) || (data.mediaType is string && data.mediaType in ['IMAGE', 'VIDEO'])) &&
              (!('imageUrl' in data) || isSafeHttpsUrl(data.imageUrl)) &&
              (!('imageBase64' in data) || (data.imageBase64 is string && data.imageBase64.size() <= 450000)) &&
+             (!('videoUrl' in data) || isSafeHttpsUrl(data.videoUrl)) &&
+             (!('videoBase64' in data) || (data.videoBase64 is string && data.videoBase64.size() <= 700000)) &&
+             (!('imageBase64' in data) || !('videoBase64' in data) || (data.imageBase64.size() + data.videoBase64.size()) <= 800000) &&
+             (!('placement' in data) || (data.placement is string && data.placement in ['ALL_SCREENS', 'LOGIN_TOP', 'LOGIN_BOTTOM', 'DASHBOARD_TOP', 'DASHBOARD_BOTTOM', 'DEVICES', 'WIFI', 'SECURITY', 'ADVANCED'])) &&
+             (!('displayHeightDp' in data) || (data.displayHeightDp is int && data.displayHeightDp >= 80 && data.displayHeightDp <= 320)) &&
+             (!('contentScaleMode' in data) || (data.contentScaleMode is string && data.contentScaleMode in ['CROP', 'FIT'])) &&
              (!('targetUrl' in data) || isSafeHttpsUrl(data.targetUrl)) &&
              (!('ctaLabel' in data) || (data.ctaLabel is string && data.ctaLabel.size() <= 40)) &&
              data.active is bool &&
@@ -62,6 +69,9 @@ service cloud.firestore {
              (!('latestVersionName' in data) || (data.latestVersionName is string && data.latestVersionName.size() <= 24)) &&
              (!('message' in data) || (data.message is string && data.message.size() <= 500)) &&
              (!('downloadUrl' in data) || isSafeHttpsUrl(data.downloadUrl)) &&
+             (!('guidePdfName' in data) || (data.guidePdfName is string && data.guidePdfName.size() <= 80)) &&
+             (!('guidePdfUrl' in data) || isSafeHttpsUrl(data.guidePdfUrl)) &&
+             (!('guidePdfBase64' in data) || (data.guidePdfBase64 is string && data.guidePdfBase64.size() <= 700000)) &&
              data.forceUpdate is bool &&
              data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -140,7 +150,7 @@ service cloud.firestore {
                            isValidSupportConfig(incoming())) ||
                          (configId == 'update' &&
                            incoming().keys().hasAll(['enabled', 'latestVersionCode', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['enabled', 'latestVersionCode', 'latestVersionName', 'message', 'downloadUrl', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['enabled', 'latestVersionCode', 'latestVersionName', 'message', 'downloadUrl', 'guidePdfName', 'guidePdfUrl', 'guidePdfBase64', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
                            isValidUpdateConfig(incoming()))
                        );
       allow update: if isAdmin() && isValidId(configId) &&
@@ -151,7 +161,7 @@ service cloud.firestore {
                            incoming().diff(existing()).affectedKeys().hasOnly(['whatsappEnabled', 'whatsappNumber', 'updatedBy', 'updatedAt'])) ||
                          (configId == 'update' &&
                            isValidUpdateConfig(incoming()) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'latestVersionCode', 'latestVersionName', 'message', 'downloadUrl', 'forceUpdate', 'updatedBy', 'updatedAt']))
+                           incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'latestVersionCode', 'latestVersionName', 'message', 'downloadUrl', 'guidePdfName', 'guidePdfUrl', 'guidePdfBase64', 'forceUpdate', 'updatedBy', 'updatedAt']))
                        );
       allow delete: if isAdmin() && isValidId(configId);
     }
@@ -163,14 +173,14 @@ service cloud.firestore {
 
       allow create: if isAdmin() && isValidId(bannerId) &&
                        incoming().keys().hasAll(['title', 'active', 'updatedBy', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['title', 'description', 'imageUrl', 'imageBase64', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['title', 'description', 'mediaType', 'imageUrl', 'imageBase64', 'videoUrl', 'videoBase64', 'placement', 'displayHeightDp', 'contentScaleMode', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']) &&
                        incoming().updatedBy == request.auth.uid &&
                        isValidAdBanner(incoming());
 
       allow update: if isAdmin() && isValidId(bannerId) &&
                        isValidAdBanner(incoming()) &&
                        incoming().updatedBy == request.auth.uid &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'imageUrl', 'imageBase64', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'mediaType', 'imageUrl', 'imageBase64', 'videoUrl', 'videoBase64', 'placement', 'displayHeightDp', 'contentScaleMode', 'targetUrl', 'ctaLabel', 'active', 'updatedBy', 'updatedAt']);
 
       allow delete: if isAdmin() && isValidId(bannerId);
 

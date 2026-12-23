@@ -488,3 +488,115 @@ test("Ad banner imageBase64 and app_config/update: enforce size/URL/admin checks
     })
   );
 });
+
+test("Multi-banner placements, sizing & video fields: validate bounds and combined media cap", async () => {
+  const past = new Date(Date.now() - 5000);
+  const adminDb = adminContext().firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Valid image banner on WIFI tab with custom height & FIT scale
+  await assertSucceeds(
+    adminDb.collection("ad_banners").doc("ad_wifi_1").set({
+      title: "عرض الواي فاي",
+      mediaType: "IMAGE",
+      placement: "WIFI",
+      displayHeightDp: 200,
+      contentScaleMode: "FIT",
+      imageBase64: "iVBORw0KGgoAAAANSUhEUg==",
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Valid video banner with direct https URL on DASHBOARD_TOP
+  await assertSucceeds(
+    adminDb.collection("ad_banners").doc("ad_vid_1").set({
+      title: "إعلان فيديو",
+      mediaType: "VIDEO",
+      placement: "DASHBOARD_TOP",
+      displayHeightDp: 180,
+      contentScaleMode: "CROP",
+      videoUrl: "https://example.com/promo.mp4",
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Public query returns active banners list
+  await assertSucceeds(unauthDb.collection("ad_banners").where("active", "==", true).get());
+
+  // Reject invalid placement
+  await assertFails(
+    adminDb.collection("ad_banners").doc("bad_place").set({
+      title: "Bad place",
+      placement: "UNKNOWN_SLOT",
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Reject out-of-range displayHeightDp
+  await assertFails(
+    adminDb.collection("ad_banners").doc("bad_height").set({
+      title: "Bad height",
+      displayHeightDp: 500,
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Reject insecure http:// videoUrl
+  await assertFails(
+    adminDb.collection("ad_banners").doc("bad_video_url").set({
+      title: "Bad video",
+      mediaType: "VIDEO",
+      videoUrl: "http://example.com/insecure.mp4",
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Reject combined imageBase64 + videoBase64 > 800000 chars
+  await assertFails(
+    adminDb.collection("ad_banners").doc("too_heavy").set({
+      title: "Heavy",
+      mediaType: "VIDEO",
+      imageBase64: "A".repeat(400000),
+      videoBase64: "B".repeat(450000),
+      active: true,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Accept lightweight PDF attachment on app_config/update
+  await assertSucceeds(
+    adminDb.collection("app_config").doc("update").set({
+      enabled: true,
+      latestVersionCode: 3,
+      latestVersionName: "1.2",
+      message: "اقرأ ملف التغييرات",
+      downloadUrl: "https://github.com/mosharf104-png/My-Router/releases/latest",
+      guidePdfName: "notes.pdf",
+      guidePdfUrl: "",
+      guidePdfBase64: "JVBERi0xLjQK",
+      forceUpdate: false,
+      updatedBy: ADMIN_UID,
+      updatedAt: past,
+    })
+  );
+
+  // Reject oversized PDF attachment (> 700000 chars)
+  await assertFails(
+    adminDb.collection("app_config").doc("update").update({
+      guidePdfBase64: "P".repeat(700001),
+      updatedBy: ADMIN_UID,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});

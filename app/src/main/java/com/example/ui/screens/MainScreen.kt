@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.analytics.AdAnalyticsRepository
 import com.example.analytics.AdBanner
+import com.example.analytics.AdPlacement
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterManager
 import com.example.router.RouterPageTarget
@@ -40,7 +41,7 @@ fun MainScreen(
     routerManager: RouterManager,
     sessionEngine: HuaweiSessionEngine,
     adAnalyticsRepository: AdAnalyticsRepository,
-    activeBanner: AdBanner?,
+    activeBanners: List<AdBanner>,
     onOpenFallbackPage: (RouterPageTarget) -> Unit,
     onOpenSupportChat: () -> Unit,
     onOpenAdminPanel: () -> Unit,
@@ -147,44 +148,65 @@ fun MainScreen(
             }
         }
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            when (selectedTab) {
-                MainTab.DASHBOARD -> DashboardTab(
-                    routerManager = routerManager,
-                    sessionEngine = sessionEngine,
-                    adAnalyticsRepository = adAnalyticsRepository,
-                    activeBanner = activeBanner,
-                    onOpenFallbackPage = onOpenFallbackPage,
-                    onShowDebug = onShowDebug
-                )
-                MainTab.DEVICES -> DevicesTab(
-                    routerManager = routerManager,
-                    sessionEngine = sessionEngine,
-                    onOpenFallbackPage = onOpenFallbackPage
-                )
-                MainTab.WIFI -> WifiTab(
-                    routerManager = routerManager,
-                    sessionEngine = sessionEngine,
-                    onOpenFallbackPage = onOpenFallbackPage
-                )
-                MainTab.SECURITY -> SecurityTab(
-                    routerManager = routerManager,
-                    sessionEngine = sessionEngine,
-                    onOpenFallbackPage = onOpenFallbackPage,
-                    onLogout = { shouldClear ->
-                        clearCredsOnLogout = shouldClear
-                        showLogoutDialog = true
-                    }
-                )
-                MainTab.ADVANCED -> AdvancedTab(
-                    routerManager = routerManager,
-                    sessionEngine = sessionEngine,
-                    onOpenRouterPage = onOpenFallbackPage
-                )
+            val tabSlot = when (selectedTab) {
+                MainTab.DEVICES -> AdPlacement.DEVICES
+                MainTab.WIFI -> AdPlacement.WIFI
+                MainTab.SECURITY -> AdPlacement.SECURITY
+                MainTab.ADVANCED -> AdPlacement.ADVANCED
+                MainTab.DASHBOARD -> null
+            }
+            if (tabSlot != null) {
+                val tabBanners = activeBanners.filter {
+                    AdPlacement.fromWire(it.placement) == tabSlot
+                }
+                if (tabBanners.isNotEmpty()) {
+                    DirectAdBannerList(
+                        banners = tabBanners,
+                        repository = adAnalyticsRepository,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (selectedTab) {
+                    MainTab.DASHBOARD -> DashboardTab(
+                        routerManager = routerManager,
+                        sessionEngine = sessionEngine,
+                        adAnalyticsRepository = adAnalyticsRepository,
+                        activeBanners = activeBanners,
+                        onOpenFallbackPage = onOpenFallbackPage,
+                        onShowDebug = onShowDebug
+                    )
+                    MainTab.DEVICES -> DevicesTab(
+                        routerManager = routerManager,
+                        sessionEngine = sessionEngine,
+                        onOpenFallbackPage = onOpenFallbackPage
+                    )
+                    MainTab.WIFI -> WifiTab(
+                        routerManager = routerManager,
+                        sessionEngine = sessionEngine,
+                        onOpenFallbackPage = onOpenFallbackPage
+                    )
+                    MainTab.SECURITY -> SecurityTab(
+                        routerManager = routerManager,
+                        sessionEngine = sessionEngine,
+                        onOpenFallbackPage = onOpenFallbackPage,
+                        onLogout = { shouldClear ->
+                            clearCredsOnLogout = shouldClear
+                            showLogoutDialog = true
+                        }
+                    )
+                    MainTab.ADVANCED -> AdvancedTab(
+                        routerManager = routerManager,
+                        sessionEngine = sessionEngine,
+                        onOpenRouterPage = onOpenFallbackPage
+                    )
+                }
             }
         }
     }

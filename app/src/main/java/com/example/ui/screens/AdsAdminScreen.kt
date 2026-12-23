@@ -480,302 +480,6 @@ private fun AdminMetricTile(label: String, value: String, color: Color, modifier
 }
 
 @Composable
-private fun AdminBannerEditorSection(repository: AdAnalyticsRepository) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var title by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var imageUrl by remember { mutableStateOf("") }
-    var imageBase64 by remember { mutableStateOf("") }
-    var targetUrl by remember { mutableStateOf("") }
-    var ctaLabel by remember { mutableStateOf("عرض التفاصيل") }
-    var active by remember { mutableStateOf(false) }
-
-    var loadedOnce by remember { mutableStateOf(false) }
-    var compressing by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
-    var statusMsg by remember { mutableStateOf<String?>(null) }
-    var isError by remember { mutableStateOf(false) }
-
-    val bannerImagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            compressing = true
-            statusMsg = null
-            isError = false
-            scope.launch {
-                ImageCompressHelper.compressUriToBase64(context, uri)
-                    .onSuccess { encoded ->
-                        imageBase64 = encoded
-                        statusMsg = "تم تجهيز صورة البانر بنجاح. اضغط «حفظ ونشر البانر» لتفعيلها."
-                    }
-                    .onFailure { err ->
-                        isError = true
-                        statusMsg = err.localizedMessage ?: "تعذر معالجة الصورة المختارة"
-                    }
-                compressing = false
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        if (!loadedOnce) {
-            repository.fetchBannerForAdmin()?.let { b ->
-                title = b.title
-                description = b.description
-                imageUrl = b.imageUrl
-                imageBase64 = b.imageBase64
-                targetUrl = b.targetUrl
-                ctaLabel = b.ctaLabel.ifBlank { "عرض التفاصيل" }
-                active = b.active
-            }
-            loadedOnce = true
-        }
-    }
-
-    val previewBitmap = remember(imageBase64) {
-        ImageCompressHelper.decodeBase64ToBitmap(imageBase64)
-    }
-    val safePreviewUrl = imageUrl.trim().takeIf { it.startsWith("https://") }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text("التحكم في بانر الإعلانات المباشر", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Text(
-            text = "أي تغيير أو رفع صورة هنا يصل فورًا لكل المستخدمين بدون الحاجة لتحديث APK جديد.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        // Show / Hide Ads Toggle Card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = if (active) {
-                    StatusOnline.copy(alpha = 0.12f)
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                }
-            )
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = if (active) "الإعلانات مفعّلة (ظاهرة)" else "الإعلانات مخفية",
-                        fontWeight = FontWeight.Bold,
-                        color = if (active) StatusOnline else MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "تحكم سريع في إظهار أو إخفاء البانر من التطبيق",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = active,
-                    onCheckedChange = { active = it },
-                    modifier = Modifier.testTag("admin_banner_active_switch")
-                )
-            }
-        }
-
-        // Upload Banner Image from Phone (zero-permission Photo Picker -> compressed Base64)
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text("رفع صورة بانر من الهاتف", fontWeight = FontWeight.Bold)
-                Text(
-                    text = "تُضغط الصورة تلقائيًا لتعمل بسرعة داخل التطبيق بدون الحاجة لرفعها على موقع خارجي.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (previewBitmap != null) {
-                    Image(
-                        bitmap = previewBitmap.asImageBitmap(),
-                        contentDescription = "معاينة صورة البانر المرفوعة",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                    )
-                } else if (safePreviewUrl != null) {
-                    AsyncImage(
-                        model = safePreviewUrl,
-                        contentDescription = "معاينة رابط صورة البانر",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = {
-                            bannerImagePicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        enabled = !compressing && !saving,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("admin_upload_banner_button"),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        if (compressing) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("جارٍ الضغط...")
-                        } else {
-                            Icon(Icons.Default.AddPhotoAlternate, contentDescription = null)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (imageBase64.isNotBlank()) "تغيير الصورة" else "اختيار صورة")
-                        }
-                    }
-
-                    if (imageBase64.isNotBlank()) {
-                        OutlinedButton(
-                            onClick = {
-                                imageBase64 = ""
-                                statusMsg = "تمت إزالة الصورة المرفوعة (اضغط حفظ لتأكيد التعديل)."
-                                isError = false
-                            },
-                            enabled = !compressing && !saving,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("admin_remove_banner_image_button"),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Default.Delete, contentDescription = "إزالة الصورة", tint = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
-            }
-        }
-
-        OutlinedTextField(
-            value = title,
-            onValueChange = { title = it },
-            label = { Text("عنوان الإعلان *") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        )
-        OutlinedTextField(
-            value = description,
-            onValueChange = { description = it },
-            label = { Text("وصف مختصر (اختياري)") },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        )
-        OutlinedTextField(
-            value = targetUrl,
-            onValueChange = { targetUrl = it },
-            label = { Text("رابط المعلن عند الضغط (https://)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        )
-        OutlinedTextField(
-            value = ctaLabel,
-            onValueChange = { ctaLabel = it },
-            label = { Text("نص زر الإعلان") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        )
-        OutlinedTextField(
-            value = imageUrl,
-            onValueChange = { imageUrl = it },
-            label = { Text("أو رابط صورة خارجي اختياري (https://)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        )
-
-        Button(
-            onClick = {
-                saving = true
-                statusMsg = null
-                isError = false
-                scope.launch {
-                    val res = repository.saveAdBanner(
-                        title = title,
-                        description = description,
-                        imageUrl = imageUrl,
-                        targetUrl = targetUrl,
-                        ctaLabel = ctaLabel,
-                        active = active,
-                        imageBase64 = imageBase64
-                    )
-                    saving = false
-                    res.onSuccess {
-                        statusMsg = if (active) {
-                            "تم حفظ البانر ونشره للجميع بنجاح"
-                        } else {
-                            "تم حفظ البانر وإخفاؤه من التطبيق"
-                        }
-                        Toast.makeText(context, statusMsg, Toast.LENGTH_SHORT).show()
-                    }.onFailure { err ->
-                        isError = true
-                        statusMsg = err.localizedMessage ?: "تعذر حفظ البانر"
-                    }
-                }
-            },
-            enabled = !saving && !compressing,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 50.dp)
-                .testTag("admin_save_banner_button"),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            if (saving) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
-            } else {
-                Icon(Icons.Default.Publish, contentDescription = null)
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("حفظ ونشر البانر", fontWeight = FontWeight.Bold)
-            }
-        }
-
-        statusMsg?.let {
-            Text(
-                text = it,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (isError) MaterialTheme.colorScheme.error else StatusOnline
-            )
-        }
-    }
-}
-
-@Composable
 private fun AdminUpdateAndSupportSection(repository: AdAnalyticsRepository) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -786,12 +490,40 @@ private fun AdminUpdateAndSupportSection(repository: AdAnalyticsRepository) {
     var latestVersionName by remember { mutableStateOf("1.1") }
     var updateMessage by remember { mutableStateOf("") }
     var downloadUrl by remember { mutableStateOf("") }
+    var guidePdfName by remember { mutableStateOf("") }
+    var guidePdfUrl by remember { mutableStateOf("") }
+    var guidePdfBase64 by remember { mutableStateOf("") }
 
     var waEnabled by remember { mutableStateOf(false) }
     var waNumber by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
+    var processingPdf by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
+
+    val pdfPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            processingPdf = true
+            statusMsg = null
+            isError = false
+            scope.launch {
+                ImageCompressHelper.readPdfUriToBase64(context, uri)
+                    .onSuccess { (name, encoded) ->
+                        guidePdfName = name
+                        guidePdfBase64 = encoded
+                        val kb = ((encoded.length * 3) / 4) / 1024
+                        statusMsg = "تم تجهيز ملف PDF: $name (~${kb} KB). اضغط «حفظ إعدادات التحديث» لنشره."
+                    }
+                    .onFailure { err ->
+                        isError = true
+                        statusMsg = err.localizedMessage ?: "تعذر قراءة ملف PDF"
+                    }
+                processingPdf = false
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         repository.fetchUpdateConfig()?.let { cfg ->
@@ -801,12 +533,17 @@ private fun AdminUpdateAndSupportSection(repository: AdAnalyticsRepository) {
             latestVersionName = cfg.latestVersionName
             updateMessage = cfg.message
             downloadUrl = cfg.downloadUrl
+            guidePdfName = cfg.guidePdfName
+            guidePdfUrl = cfg.guidePdfUrl
+            guidePdfBase64 = cfg.guidePdfBase64
         }
         repository.fetchSupportConfig()?.let { cfg ->
             waEnabled = cfg.whatsappEnabled
             waNumber = cfg.whatsappNumber
         }
     }
+
+    val pdfKb = remember(guidePdfBase64) { if (guidePdfBase64.isBlank()) 0 else ((guidePdfBase64.length * 3) / 4) / 1024 }
 
     Column(
         modifier = Modifier
@@ -894,11 +631,71 @@ private fun AdminUpdateAndSupportSection(repository: AdAnalyticsRepository) {
                 OutlinedTextField(
                     value = downloadUrl,
                     onValueChange = { downloadUrl = it },
-                    label = { Text("رابط تحميل النسخة الجديدة (https://)") },
+                    label = { Text("رابط تحميل ملف APK المباشر (https://)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 )
+                Surface(
+                    color = StatusWarning.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "ملاحظة: ملف الـ APK حجمه كبير (20–40MB) ولا يمكن تخزينه داخل قاعدة البيانات المجانية (الحد 1MB). ارفعه مجانًا على GitHub Releases في مستودعك أو Google Drive والصق رابطه هنا.",
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+
+                HorizontalDivider()
+                Text("إرفاق ملف PDF للتحديث أو الشرح (اختياري)", fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = { pdfPicker.launch(arrayOf("application/pdf")) },
+                        enabled = !processingPdf && !saving,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("admin_upload_pdf_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (guidePdfBase64.isNotBlank()) "تغيير ملف PDF" else "رفع PDF (حتى 480 KB)")
+                    }
+                    if (guidePdfBase64.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                guidePdfBase64 = ""
+                                guidePdfName = ""
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "إزالة ملف PDF", tint = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+                if (pdfKb > 0) {
+                    Text(
+                        text = "مرفق: $guidePdfName (~$pdfKb KB)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StatusOnline
+                    )
+                }
+                OutlinedTextField(
+                    value = guidePdfUrl,
+                    onValueChange = { guidePdfUrl = it },
+                    label = { Text("أو رابط ملف PDF كبير (https://)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+
                 Button(
                     onClick = {
                         val code = latestVersionCodeText.toIntOrNull() ?: 0
@@ -917,7 +714,10 @@ private fun AdminUpdateAndSupportSection(repository: AdAnalyticsRepository) {
                                 latestVersionName = latestVersionName,
                                 message = updateMessage,
                                 downloadUrl = downloadUrl,
-                                forceUpdate = forceUpdate
+                                forceUpdate = forceUpdate,
+                                guidePdfName = guidePdfName,
+                                guidePdfUrl = guidePdfUrl,
+                                guidePdfBase64 = guidePdfBase64
                             )
                             saving = false
                             res.onSuccess {
@@ -933,7 +733,7 @@ private fun AdminUpdateAndSupportSection(repository: AdAnalyticsRepository) {
                             }
                         }
                     },
-                    enabled = !saving,
+                    enabled = !saving && !processingPdf,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)

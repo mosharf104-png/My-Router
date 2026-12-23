@@ -38,7 +38,7 @@ fun DashboardTab(
     routerManager: RouterManager,
     sessionEngine: HuaweiSessionEngine,
     adAnalyticsRepository: AdAnalyticsRepository,
-    activeBanner: AdBanner?,
+    activeBanners: List<AdBanner>,
     onOpenFallbackPage: (RouterPageTarget) -> Unit,
     onShowDebug: () -> Unit
 ) {
@@ -140,10 +140,13 @@ fun DashboardTab(
             }
         }
 
-        // Compact Direct Advertiser Banner (if owner published an active banner)
-        if (activeBanner != null) {
-            DirectAdBanner(
-                banner = activeBanner,
+        // Compact Direct Advertiser Banners (DASHBOARD_TOP or ALL_SCREENS)
+        val topBanners = activeBanners.filter {
+            com.example.analytics.AdPlacement.fromWire(it.placement).matches(com.example.analytics.AdPlacement.DASHBOARD_TOP)
+        }
+        if (topBanners.isNotEmpty()) {
+            DirectAdBannerList(
+                banners = topBanners,
                 repository = adAnalyticsRepository
             )
         }
@@ -484,6 +487,17 @@ fun DashboardTab(
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("الصفحة الأصلية (احتياطي)")
             }
+        }
+
+        // Optional Direct Advertiser Banners (DASHBOARD_BOTTOM)
+        val bottomBanners = activeBanners.filter {
+            com.example.analytics.AdPlacement.fromWire(it.placement) == com.example.analytics.AdPlacement.DASHBOARD_BOTTOM
+        }
+        if (bottomBanners.isNotEmpty()) {
+            DirectAdBannerList(
+                banners = bottomBanners,
+                repository = adAnalyticsRepository
+            )
         }
     }
 

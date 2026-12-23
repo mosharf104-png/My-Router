@@ -1089,16 +1089,31 @@ class HuaweiSessionEngine(
                     else -> visitAndExtractOnceUnlocked(base, target, mutableSetOf())
                 }
                 when (res) {
-                    is RouterCommandResult.Success ->
+                    is RouterCommandResult.Success -> {
                         routerManager.setActionStatus(isBusy = false, message = res.message, markSuccess = true)
-                    is RouterCommandResult.SessionExpired -> {
-                        routerManager.setActionStatus(isBusy = false, message = res.message, isError = true)
-                        routerManager.logout(clearSavedCredentials = false)
+                        res
                     }
-                    is RouterCommandResult.Failed ->
+                    is RouterCommandResult.SessionExpired -> {
+                        // Verify the router root/home session before logging out; missing sub-pages
+                        // can redirect to the login page even while the session is still alive.
+                        if (verifySessionStillActiveUnlocked(base)) {
+                            val safeMsg = "الجلسة ما زالت نشطة، لكن صفحة ${target.titleAr} غير متاحة بهذا المسار في إصدار الراوتر. جرّب «الصفحة الأصلية (احتياطي)»."
+                            routerManager.logMessage(safeMsg)
+                            routerManager.setActionStatus(isBusy = false, message = safeMsg, isError = false)
+                            RouterCommandResult.Failed(safeMsg, fallbackTarget = target)
+                        } else {
+                            val expiredMsg = "انتهت مهلة جلسة الراوتر بسبب الخمول — اضغط تسجيل الدخول مجددًا (بياناتك المحفوظة جاهزة)."
+                            routerManager.logMessage("تم التحقق من انتهاء جلسة الراوتر عند فحص ${target.titleAr} -> تسجيل خروج آمن.")
+                            routerManager.setActionStatus(isBusy = false, message = expiredMsg, isError = true)
+                            routerManager.logout(clearSavedCredentials = false)
+                            RouterCommandResult.SessionExpired(expiredMsg)
+                        }
+                    }
+                    is RouterCommandResult.Failed -> {
                         routerManager.setActionStatus(isBusy = false, message = res.message, isError = true)
+                        res
+                    }
                 }
-                res
             } catch (ce: CancellationException) {
                 routerManager.setActionStatus(isBusy = false, message = "تم إلغاء التحديث.")
                 throw ce
@@ -1116,6 +1131,25 @@ class HuaweiSessionEngine(
             }
         }
     }.also { activeJob = it }.await()
+
+    /**
+     * Checks whether the router session is genuinely active before auto-logging out.
+     * Prevents false logouts caused by routers redirecting unknown/missing sub-pages to login.
+     */
+    private suspend fun verifySessionStillActiveUnlocked(base: String): Boolean {
+        val checkPaths = listOfNotNull(
+            workingTargetPaths[RouterPageTarget.DEVICE_INFO],
+            "/index.asp",
+            "/"
+        ).distinct()
+        for (path in checkPaths) {
+            val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 4_500, hintSelector = "body")
+            if (loaded == null) continue
+            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS))
+            if (st.optString("status") == "authenticated") return true
+        }
+        return false
+    }
 
     private suspend fun visitMacFilterOnceUnlocked(
         base: String,

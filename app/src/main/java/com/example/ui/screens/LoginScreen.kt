@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.BuildConfig
 import com.example.analytics.AdAnalyticsRepository
 import com.example.analytics.AdBanner
+import com.example.analytics.AdPlacement
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterAuthState
 import com.example.router.RouterManager
@@ -62,7 +63,7 @@ fun LoginScreen(
     routerManager: RouterManager,
     sessionEngine: HuaweiSessionEngine,
     adAnalyticsRepository: AdAnalyticsRepository,
-    activeBanner: AdBanner?,
+    activeBanners: List<AdBanner>,
     onOpenManualConsole: (String, RouterPageTarget) -> Unit,
     onOpenSupportChat: () -> Unit,
     onOpenAdminPanel: () -> Unit,
@@ -402,10 +403,13 @@ fun LoginScreen(
                 }
             }
 
-            // Optional Direct Advertiser Banner (when enabled by owner)
-            if (activeBanner != null) {
-                DirectAdBanner(
-                    banner = activeBanner,
+            // Optional Direct Advertiser Banners (LOGIN_TOP or ALL_SCREENS)
+            val topLoginBanners = activeBanners.filter {
+                AdPlacement.fromWire(it.placement).matches(AdPlacement.LOGIN_TOP)
+            }
+            if (topLoginBanners.isNotEmpty()) {
+                DirectAdBannerList(
+                    banners = topLoginBanners,
                     repository = adAnalyticsRepository,
                     modifier = Modifier.widthIn(max = 560.dp)
                 )
@@ -757,6 +761,18 @@ fun LoginScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+
+            // Optional Direct Advertiser Banners (LOGIN_BOTTOM)
+            val bottomLoginBanners = activeBanners.filter {
+                AdPlacement.fromWire(it.placement) == AdPlacement.LOGIN_BOTTOM
+            }
+            if (bottomLoginBanners.isNotEmpty()) {
+                DirectAdBannerList(
+                    banners = bottomLoginBanners,
+                    repository = adAnalyticsRepository,
+                    modifier = Modifier.widthIn(max = 560.dp)
+                )
             }
 
             Row(

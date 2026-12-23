@@ -5,14 +5,60 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 
+enum class AdPlacement(val wireValue: String, val labelAr: String) {
+    ALL_SCREENS("ALL_SCREENS", "كل الشاشات (الدخول + الرئيسية)"),
+    LOGIN_TOP("LOGIN_TOP", "شاشة الدخول (فوق النموذج)"),
+    LOGIN_BOTTOM("LOGIN_BOTTOM", "شاشة الدخول (أسفل الشاشة)"),
+    DASHBOARD_TOP("DASHBOARD_TOP", "الرئيسية (أعلى الصفحة)"),
+    DASHBOARD_BOTTOM("DASHBOARD_BOTTOM", "الرئيسية (أسفل الصفحة)"),
+    DEVICES("DEVICES", "تبويب الأجهزة المتصلة"),
+    WIFI("WIFI", "تبويب الواي فاي"),
+    SECURITY("SECURITY", "تبويب الأمان"),
+    ADVANCED("ADVANCED", "تبويب متقدم");
+
+    fun matches(slot: AdPlacement): Boolean =
+        this == ALL_SCREENS || this == slot
+
+    companion object {
+        fun fromWire(raw: String?): AdPlacement =
+            entries.firstOrNull { it.wireValue == raw } ?: ALL_SCREENS
+    }
+}
+
+enum class AdMediaType(val wireValue: String, val labelAr: String) {
+    IMAGE("IMAGE", "صورة"),
+    VIDEO("VIDEO", "فيديو");
+
+    companion object {
+        fun fromWire(raw: String?): AdMediaType =
+            entries.firstOrNull { it.wireValue == raw } ?: IMAGE
+    }
+}
+
+enum class AdScaleMode(val wireValue: String, val labelAr: String) {
+    CROP("CROP", "ملء الإطار"),
+    FIT("FIT", "عرض كامل بدون قص");
+
+    companion object {
+        fun fromWire(raw: String?): AdScaleMode =
+            entries.firstOrNull { it.wireValue == raw } ?: CROP
+    }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class AdBanner(
     @DocumentId val id: String = "",
     val title: String = "",
     val description: String = "",
+    val mediaType: String = "IMAGE",
     val imageUrl: String = "",
     val imageBase64: String = "",
+    val videoUrl: String = "",
+    val videoBase64: String = "",
+    val placement: String = "ALL_SCREENS",
+    val displayHeightDp: Int = 140,
+    val contentScaleMode: String = "CROP",
     val targetUrl: String = "",
     val ctaLabel: String = "",
     val active: Boolean = false,
@@ -39,6 +85,9 @@ data class AppUpdateConfig(
     val latestVersionName: String = "",
     val message: String = "",
     val downloadUrl: String = "",
+    val guidePdfName: String = "",
+    val guidePdfUrl: String = "",
+    val guidePdfBase64: String = "",
     val forceUpdate: Boolean = false,
     val updatedBy: String = "",
     val updatedAt: Timestamp? = null

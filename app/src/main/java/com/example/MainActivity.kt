@@ -22,11 +22,12 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
 import androidx.credentials.CredentialManager
 import com.example.analytics.AdAnalyticsRepository
-import com.example.analytics.AdBanner
 import com.example.analytics.GoogleAuthHelper
+import com.example.analytics.ImageCompressHelper
 import com.example.router.HuaweiSessionEngine
 import com.example.router.RouterAppViewModel
 import com.example.router.RouterAuthState
@@ -64,8 +65,8 @@ class MainActivity : ComponentActivity() {
                         val authState by routerManager.authState.collectAsState()
                         val pendingSslPrompt by sessionEngine.pendingSslPrompt.collectAsState()
                         val detectedRouter by routerManager.detectedRouterState.collectAsState()
-                        val activeBanner by adAnalyticsRepository.observeActiveBanner()
-                            .collectAsState(initial = null)
+                        val activeBanners by adAnalyticsRepository.observeActiveBanners()
+                            .collectAsState(initial = emptyList())
                         val updateConfig by adAnalyticsRepository.observeUpdateConfig()
                             .collectAsState(initial = null)
                         val coroutineScope = rememberCoroutineScope()
@@ -116,7 +117,7 @@ class MainActivity : ComponentActivity() {
                                 routerManager = routerManager,
                                 sessionEngine = sessionEngine,
                                 adAnalyticsRepository = adAnalyticsRepository,
-                                activeBanner = activeBanner,
+                                activeBanners = activeBanners,
                                 onOpenFallbackPage = { target ->
                                     activeConsoleRequest = Pair(
                                         routerManager.activeBaseUrl.value,
@@ -136,7 +137,7 @@ class MainActivity : ComponentActivity() {
                                 routerManager = routerManager,
                                 sessionEngine = sessionEngine,
                                 adAnalyticsRepository = adAnalyticsRepository,
-                                activeBanner = activeBanner,
+                                activeBanners = activeBanners,
                                 onOpenManualConsole = { baseUrl, target ->
                                     activeConsoleRequest = Pair(baseUrl, target)
                                 },
@@ -260,6 +261,8 @@ class MainActivity : ComponentActivity() {
                         }
                         activeUpdate?.let { cfg ->
                             val safeDownloadUrl = cfg.downloadUrl.trim().takeIf { it.startsWith("https://") }
+                            val safePdfUrl = cfg.guidePdfUrl.trim().takeIf { it.startsWith("https://") }
+                            val hasPdf = cfg.guidePdfBase64.isNotBlank() || safePdfUrl != null
                             val versionLabel = cfg.latestVersionName.trim().ifBlank { "#${cfg.latestVersionCode}" }
                             val canDismissLater = !cfg.forceUpdate || safeDownloadUrl == null
                             AlertDialog(
@@ -286,6 +289,47 @@ class MainActivity : ComponentActivity() {
                                             },
                                             style = MaterialTheme.typography.bodyMedium
                                         )
+                                        if (hasPdf) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    if (cfg.guidePdfBase64.isNotBlank()) {
+                                                        coroutineScope.launch {
+                                                            val file = ImageCompressHelper.decodeBase64PdfToCacheFile(
+                                                                context = this@MainActivity,
+                                                                fileName = cfg.guidePdfName,
+                                                                rawBase64 = cfg.guidePdfBase64
+                                                            )
+                                                            if (file != null) {
+                                                                runCatching {
+                                                                    val contentUri = FileProvider.getUriForFile(
+                                                                        this@MainActivity,
+                                                                        "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                                                        file
+                                                                    )
+                                                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                                        setDataAndType(contentUri, "application/pdf")
+                                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                                    }
+                                                                    startActivity(intent)
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if (safePdfUrl != null) {
+                                                        runCatching {
+                                                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safePdfUrl)))
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = if (cfg.guidePdfName.isNotBlank()) {
+                                                        "عرض ملف PDF (${cfg.guidePdfName})"
+                                                    } else {
+                                                        "عرض ملف PDF المرفق"
+                                                    }
+                                                )
+                                            }
+                                        }
                                         if (cfg.forceUpdate && safeDownloadUrl != null) {
                                             Surface(
                                                 color = MaterialTheme.colorScheme.errorContainer,
