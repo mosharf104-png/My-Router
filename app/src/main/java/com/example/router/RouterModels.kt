@@ -246,7 +246,18 @@ enum class RouterPageTarget(val titleAr: String, val keywords: List<String>, val
     GUEST_WIFI("شبكة الضيوف", listOf("guest", "ssid2"), listOf("/html/amp/wlanbasic/WlanGuest.asp", "/html/amp/wlanbasic/WlanBasic.asp")),
     WPS("إعدادات WPS", listOf("wps"), listOf("/html/amp/wlanbasic/WlanBasic.asp", "/html/amp/wlanadv/WlanAdvance.asp")),
     MAC_FILTER("فلترة عناوين MAC", listOf("wlanmacfilter", "macfilter", "mac filter"), listOf("/html/bbsp/wlanmacfilter/wlanmacfilter.asp", "/html/bbsp/macfilter/macfilter.asp")),
-    PARENTAL_CONTROL("الرقابة الأبوية", listOf("parental", "time"), listOf("/html/bbsp/parentalctrl/parentalctrlstatus.asp")),
+    PARENTAL_CONTROL(
+        "الرقابة الأبوية",
+        listOf("parental", "time"),
+        listOf(
+            "/html/bbsp/parentalctrl/parentalctrlstatus.asp",
+            "/html/bbsp/parentalctrl/parentalctrlstatus_tedata.asp",
+            "/html/bbsp/parentalctrl/parentalctrltemplate.asp",
+            "/html/bbsp/parentalctrl/parentalctrlall.asp",
+            "/html/bbsp/parentalctrl/parentalctrltime.asp",
+            "/html/bbsp/parentalctrl/parentalctrlmac.asp"
+        )
+    ),
     ADMIN_PASSWORD("كلمة مرور المشرف", listOf("account", "modify password", "password", "admin"), listOf("/html/ssmp/accoutcfg/accountadmin.asp", "/html/ssmp/accoutcfg/account.asp")),
     DNS_LAN_DHCP("إعدادات LAN و DHCP و DNS", listOf("dhcp", "lan address", "dns"), listOf("/html/bbsp/dhcpservercfg/dhcp2.asp", "/html/bbsp/lanaddress/lanaddress.asp")),
     PORT_FORWARDING("تحويل المنافذ و DMZ", listOf("port mapping", "port forward", "dmz", "upnp"), listOf("/html/bbsp/portmapping/portmapping.asp", "/html/bbsp/dmz/dmz.asp")),

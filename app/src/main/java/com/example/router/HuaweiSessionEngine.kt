@@ -2054,8 +2054,50 @@ class HuaweiSessionEngine(
         }
     }.also { activeJob = it }.await()
 
+    private suspend fun navigateToNativeParentalControlLocked(base: String): Pair<String?, org.json.JSONObject?> {
+        val paths = (resolveCandidatePaths(RouterPageTarget.PARENTAL_CONTROL) +
+            listOf(
+                "/html/bbsp/parentalctrl/parentalctrlstatus.asp",
+                "/html/bbsp/parentalctrl/parentalctrlstatus_tedata.asp",
+                "/html/bbsp/parentalctrl/parentalctrltemplate.asp",
+                "/html/bbsp/parentalctrl/parentalctrlall.asp",
+                "/html/bbsp/parentalctrl/parentalctrlmac.asp",
+                "/html/bbsp/parentalctrl/parentalctrltime.asp"
+            )).distinct()
+
+        for (path in paths) {
+            val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 6_000, hintSelector = "table, form, input")
+            if (loaded == null) continue
+            val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS, timeoutMs = 2_500))
+            if (st.optString("status") == "login") continue
+            val info = parseJson(evalJs(HuaweiJsScripts.INSPECT_PARENTAL_CONTROL_JS, timeoutMs = 3_000))
+            if (info.optBoolean("found", false)) {
+                workingTargetPaths[RouterPageTarget.PARENTAL_CONTROL] = path
+                return path to info
+            }
+        }
+
+        // Fallback: open /index and click Security -> Parental Control in the sidebar menu (exact DN8245V-56 flow)
+        val idxLoaded = loadUrlAndWaitReady("$base/index", timeoutMs = 6_000, hintSelector = "iframe, a, div")
+        if (idxLoaded != null) {
+            val step1 = parseJson(evalJs(HuaweiJsScripts.OPEN_PARENTAL_MENU_JS, timeoutMs = 2_500))
+            if (step1.optBoolean("ok", false)) {
+                delay(900)
+                if (step1.optString("step") == "security") {
+                    evalJs(HuaweiJsScripts.OPEN_PARENTAL_MENU_JS, timeoutMs = 2_500)
+                    delay(1_200)
+                }
+                val info = parseJson(evalJs(HuaweiJsScripts.INSPECT_PARENTAL_CONTROL_JS, timeoutMs = 3_000))
+                if (info.optBoolean("found", false)) {
+                    return "/index#parental-control" to info
+                }
+            }
+        }
+        return null to null
+    }
+
     /**
-     * Checks inside the authenticated session whether WE DN8245V-56 exposes native parentalctrl pages.
+     * Checks inside the authenticated session whether WE DN8245V-56 exposes native Parental Control pages.
      * Never redirects the user out to a browser or WebView.
      */
     suspend fun probeParentalControlPage(): RouterCommandResult = engineScope.async {
@@ -2063,38 +2105,26 @@ class HuaweiSessionEngine(
             val base = activeBase()
             routerManager.setActionStatus(isBusy = true, message = "جارِ فحص صفحة الرقابة الأبوية بالراوتر...")
             try {
-                val paths = (resolveCandidatePaths(RouterPageTarget.PARENTAL_CONTROL) +
-                    listOf(
-                        "/html/bbsp/parentalctrl/parentalctrlstatus.asp",
-                        "/html/bbsp/parentalctrl/parentalctrltemplate.asp",
-                        "/html/bbsp/parentalctrl/parentalctrlmac.asp",
-                        "/html/bbsp/parentalctrl/parentalctrltime.asp"
-                    )).distinct()
-                for (path in paths) {
-                    val loaded = loadUrlAndWaitReady("$base$path", timeoutMs = 6_000, hintSelector = "table, form, input")
-                    if (loaded == null) continue
-                    val st = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS, timeoutMs = 2_500))
-                    if (st.optString("status") == "login") continue
-                    val raw = evalJs(HuaweiJsScripts.EXTRACT_LIVE_DATA_JS, timeoutMs = 3_000)
-                    val obj = parseJson(raw)
-                    val rows = obj.optInt("rowsScanned", 0)
-                    val title = obj.optString("pageTitle", "").lowercase()
-                    if (obj.optBoolean("pageFound", false) && (rows >= 2 || title.contains("parental"))) {
-                        val note = "صفحة الرقابة الأبوية الأصلية متوفرة ($path). تُنفّذ الجداول الزمنية هنا مباشرة عبر فلترة MAC الحقيقية بالراوتر."
-                        routerManager.setParentalControlProbeState(
-                            ParentalControlProbeState(
-                                checked = true,
-                                nativeSupported = true,
-                                sourcePath = path,
-                                statusNote = note
-                            )
+                val (foundPath, info) = navigateToNativeParentalControlLocked(base)
+                if (foundPath != null && info != null) {
+                    val devRows = info.optInt("deviceRowsCount", 0)
+                    val timeRows = info.optInt("timeRowsCount", 0)
+                    val note = "صفحة Parental Control الأصلية متوفرة ($foundPath) — الأجهزة: $devRows • المواعيد: $timeRows. يمكنك الحفظ داخل الراوتر ليعمل تلقائيًا بدون فتح التطبيق."
+                    routerManager.setParentalControlProbeState(
+                        ParentalControlProbeState(
+                            checked = true,
+                            nativeSupported = true,
+                            sourcePath = foundPath,
+                            deviceRowsCount = devRows,
+                            timeRowsCount = timeRows,
+                            statusNote = note
                         )
-                        routerManager.logMessage("تم رصد صفحة الرقابة الأبوية الأصلية: $path (صفوف=$rows)")
-                        routerManager.setActionStatus(isBusy = false, message = note, markSuccess = true)
-                        return@withLock RouterCommandResult.Success(note)
-                    }
+                    )
+                    routerManager.logMessage("تم رصد Parental Control الأصلية: $foundPath (أجهزة=$devRows مواعيد=$timeRows)")
+                    routerManager.setActionStatus(isBusy = false, message = note, markSuccess = true)
+                    return@withLock RouterCommandResult.Success(note)
                 }
-                val note = "هذا الإصدار من راوتر WE لا يُظهر صفحة parentalctrl منفصلة، لذلك تُنفّذ جميع مواعيد الحظر والفتح فعليًا عبر فلترة MAC داخل الراوتر."
+                val note = "تعذر العثور تلقائيًا على صفحة Parental Control في مسارات الراوتر الحالية — يمكنك فتح صفحة الراوتر يدويًا أو استخدام المواعيد عبر فلترة MAC."
                 routerManager.setParentalControlProbeState(
                     ParentalControlProbeState(
                         checked = true,
@@ -2121,9 +2151,133 @@ class HuaweiSessionEngine(
     }.also { activeJob = it }.await()
 
     /**
+     * Writes [schedule] directly into Huawei DN8245V-56 native Parental Control
+     * ("Apply on all/specified devices" + "Internet Access Time Period"),
+     * so the router enforces it 24/7 even when the phone is off or app is closed.
+     */
+    suspend fun syncScheduleToRouterNativeParentalControl(schedule: DeviceSchedule): RouterCommandResult = engineScope.async {
+        commandMutex.withLock {
+            val base = activeBase()
+            val windows = DeviceScheduleEvaluator.toAllowedAccessWindows(schedule)
+            if (windows.isEmpty()) {
+                return@withLock RouterCommandResult.Failed("يجب أن تختلف ساعة الحظر عن ساعة الفتح")
+            }
+            routerManager.setActionStatus(isBusy = true, message = "جارِ حفظ الموعد داخل الراوتر...")
+            try {
+                val (foundPath, beforeInfo) = navigateToNativeParentalControlLocked(base)
+                if (foundPath == null || beforeInfo == null) {
+                    val msg = "لم يتم العثور على صفحة Parental Control داخل جلسة الراوتر. تأكد من الاتصال ثم اضغط «فتح صفحة الراوتر» لإضافة الموعد مباشرة."
+                    routerManager.setActionStatus(isBusy = false, message = msg, isError = true)
+                    return@withLock RouterCommandResult.Failed(msg)
+                }
+
+                // 1) Set scope radio (Apply on all devices / Apply on specified devices)
+                val scopeRes = parseJson(
+                    evalJs(
+                        HuaweiJsScripts.buildApplyNativeParentalScopeScript(schedule.isAllDevices),
+                        timeoutMs = 3_000
+                    )
+                )
+                delay(450)
+                if (!scopeRes.optBoolean("ok", false)) {
+                    routerManager.logMessage("Parental Control: تعذر تحديد نطاق الأجهزة (${scopeRes.optString("reason")})")
+                }
+
+                // 2) Add device MAC when scoped to a specific device
+                if (!schedule.isAllDevices) {
+                    val devRes = parseJson(
+                        evalJs(
+                            HuaweiJsScripts.buildAddNativeParentalDeviceScript(
+                                mac = schedule.macAddress,
+                                description = schedule.deviceName
+                            ),
+                            timeoutMs = 4_000
+                        )
+                    )
+                    if (!devRes.optBoolean("ok", false)) {
+                        val reason = devRes.optString("reason", "unknown")
+                        val msg = "تم فتح صفحة المواعيد ($foundPath) لكن تعذر إضافة الجهاز تلقائيًا ($reason). يمكنك إضافته من زر «فتح صفحة الراوتر»."
+                        routerManager.logMessage("Parental Control: $msg")
+                        routerManager.setActionStatus(isBusy = false, message = msg, isError = true)
+                        return@withLock RouterCommandResult.Failed(msg)
+                    }
+                    if (!devRes.optBoolean("alreadyExists", false)) {
+                        delay(1_300)
+                        // Re-open page if router navigated or refreshed after Apply
+                        navigateToNativeParentalControlLocked(base)
+                    }
+                }
+
+                // 3) Add each ALLOWED internet access window (converted from block window)
+                val everyday = schedule.daysOfWeek.size >= 7
+                val sunToSat = DeviceScheduleEvaluator.toSunToSatFlags(schedule.daysOfWeek)
+                var appliedCount = 0
+                for (win in windows) {
+                    val timeRes = parseJson(
+                        evalJs(
+                            HuaweiJsScripts.buildAddNativeParentalTimeWindowScript(
+                                startHour = win.startHour,
+                                startMinute = win.startMinute,
+                                endHour = win.endHour,
+                                endMinute = win.endMinute,
+                                everyday = everyday,
+                                sunToSat = sunToSat
+                            ),
+                            timeoutMs = 4_000
+                        )
+                    )
+                    if (!timeRes.optBoolean("ok", false)) {
+                        val reason = timeRes.optString("reason", "unknown")
+                        val msg = "تم فتح صفحة المواعيد ($foundPath) لكن تعذر حفظ الفترة ${DeviceScheduleEvaluator.formatTime(win.startHour, win.startMinute)}←${DeviceScheduleEvaluator.formatTime(win.endHour, win.endMinute)} تلقائيًا ($reason). استخدم زر «فتح صفحة الراوتر» للتحقق."
+                        routerManager.logMessage("Parental Control: $msg")
+                        routerManager.setActionStatus(isBusy = false, message = msg, isError = true)
+                        return@withLock RouterCommandResult.Failed(msg)
+                    }
+                    appliedCount++
+                    delay(1_400)
+                }
+
+                // 4) Re-read live page to confirm saved state honestly
+                val afterInfo = parseJson(evalJs(HuaweiJsScripts.INSPECT_PARENTAL_CONTROL_JS, timeoutMs = 3_000))
+                val devRowsAfter = afterInfo.optInt("deviceRowsCount", beforeInfo.optInt("deviceRowsCount", 0))
+                val timeRowsAfter = afterInfo.optInt("timeRowsCount", beforeInfo.optInt("timeRowsCount", 0))
+                routerManager.setParentalControlProbeState(
+                    ParentalControlProbeState(
+                        checked = true,
+                        nativeSupported = true,
+                        sourcePath = foundPath,
+                        deviceRowsCount = devRowsAfter,
+                        timeRowsCount = timeRowsAfter,
+                        statusNote = "تم حفظ الموعد داخل صفحة Parental Control في الراوتر ($foundPath) — الأجهزة: $devRowsAfter • المواعيد: $timeRowsAfter."
+                    )
+                )
+                val summary = DeviceScheduleEvaluator.allowedWindowsSummaryAr(schedule)
+                val okMsg = "تم إرسال $appliedCount فترة مسموح بها ($summary) إلى الراوتر — يعمل الآن بدون فتح التطبيق."
+                routerManager.recordScheduleRouterSync(schedule.id, okMsg)
+                routerManager.logMessage("Parental Control: $okMsg")
+                routerManager.setActionStatus(isBusy = false, message = okMsg, markSuccess = true)
+                RouterCommandResult.Success(okMsg)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val err = "تعذر حفظ الموعد بالراوتر: ${e.localizedMessage ?: "خطأ غير معروف"}"
+                routerManager.setActionStatus(isBusy = false, message = err, isError = true)
+                RouterCommandResult.Failed(err)
+            } finally {
+                if (routerManager.actionStatus.value.isBusy) {
+                    routerManager.setActionStatus(isBusy = false, message = null)
+                }
+            }
+        }
+    }.also { activeJob = it }.await()
+
+    /**
      * Immediately enforces [schedule] against the real router MAC filter based on the current clock.
      */
     suspend fun applyScheduleNow(schedule: DeviceSchedule): RouterCommandResult {
+        if (schedule.isAllDevices) {
+            return syncScheduleToRouterNativeParentalControl(schedule)
+        }
         val shouldBlock = DeviceScheduleEvaluator.shouldBeBlockedNow(schedule)
         val normMac = RouterSecurityHelper.normalizeMac(schedule.macAddress)
         return if (shouldBlock) {
@@ -2144,6 +2298,7 @@ class HuaweiSessionEngine(
     /**
      * Periodically evaluates enabled hourly device schedules while the session is authenticated.
      * Auto-blocks devices entering their block window and auto-unblocks devices ONLY if this schedule blocked them.
+     * Skips SCOPE_ALL schedules because those are enforced natively by Huawei Parental Control inside the router.
      */
     private fun startScheduleLoop() {
         scheduleLoopJob?.cancel()
@@ -2152,7 +2307,7 @@ class HuaweiSessionEngine(
                 delay(30_000L)
                 if (routerManager.authState.value !is RouterAuthState.Authenticated) continue
                 if (commandMutex.isLocked || routerManager.actionStatus.value.isBusy) continue
-                val schedules = routerManager.deviceSchedules.value.filter { it.enabled }
+                val schedules = routerManager.deviceSchedules.value.filter { it.enabled && !it.isAllDevices }
                 if (schedules.isEmpty()) continue
                 val macState = routerManager.macFilterState.value
                 if (!macState.pageFound || macState.isStale) continue

@@ -21,11 +21,20 @@ data class DeviceSchedule(
     val unblockMinute: Int = 0,
     val daysOfWeek: Set<Int> = ALL_DAYS,
     val enabled: Boolean = true,
+    val applyScope: String = SCOPE_SPECIFIED, // SCOPE_SPECIFIED or SCOPE_ALL
     val lastAction: String? = null, // "BLOCK" or "UNBLOCK"
     val lastExecutedAt: String? = null,
-    val lastStatusMessage: String? = null
+    val lastStatusMessage: String? = null,
+    val routerSyncedAt: String? = null,
+    val routerSyncNote: String? = null
 ) {
+    val isAllDevices: Boolean get() = applyScope == SCOPE_ALL
+
     companion object {
+        const val SCOPE_SPECIFIED = "SPECIFIED"
+        const val SCOPE_ALL = "ALL"
+        const val ALL_DEVICES_MAC = "00:00:00:00:00:00"
+
         val ALL_DAYS: Set<Int> = setOf(
             Calendar.SATURDAY,
             Calendar.SUNDAY,
@@ -49,13 +58,26 @@ data class DeviceSchedule(
 }
 
 /**
+ * Single same-day internet access window (HH:MM -> HH:MM) used by Huawei DN8245V-56
+ * native Parental Control ("Internet Access Time Period" defines ALLOWED access).
+ */
+data class AllowedAccessWindow(
+    val startHour: Int,
+    val startMinute: Int,
+    val endHour: Int,
+    val endMinute: Int
+)
+
+/**
  * Honest probe state for Huawei DN8245V-56 native parentalctrlstatus.asp page.
  */
 data class ParentalControlProbeState(
     val checked: Boolean = false,
     val nativeSupported: Boolean = false,
     val sourcePath: String? = null,
-    val statusNote: String = "تُنفَّذ الجداول الزمنية مباشرة عبر فلترة MAC الحقيقية داخل الراوتر."
+    val deviceRowsCount: Int = 0,
+    val timeRowsCount: Int = 0,
+    val statusNote: String = "يمكن حفظ الموعد مباشرة داخل صفحة Parental Control في الراوتر ليعمل تلقائيًا بدون فتح التطبيق."
 )
 
 /**
@@ -70,6 +92,75 @@ object DeviceScheduleEvaluator {
         val start = schedule.blockHour * 60 + schedule.blockMinute
         val end = schedule.unblockHour * 60 + schedule.unblockMinute
         return start > end
+    }
+
+    /**
+     * Converts a BLOCK window (blockTime -> unblockTime) into one or two same-day
+     * ALLOWED internet access windows for Huawei DN8245V-56 Parental Control.
+     * - Overnight block 23:00 -> 07:00 => allowed [07:00 -> 23:00]
+     * - Daytime block 15:00 -> 18:00   => allowed [00:00 -> 15:00, 18:00 -> 23:59]
+     */
+    fun toAllowedAccessWindows(schedule: DeviceSchedule): List<AllowedAccessWindow> {
+        val blockStart = schedule.blockHour.coerceIn(0, 23) * 60 + schedule.blockMinute.coerceIn(0, 59)
+        val blockEnd = schedule.unblockHour.coerceIn(0, 23) * 60 + schedule.unblockMinute.coerceIn(0, 59)
+        if (blockStart == blockEnd) return emptyList()
+
+        return if (blockStart > blockEnd) {
+            // Blocked overnight (e.g. 23:00 -> 07:00) => allowed during daytime [07:00 -> 23:00]
+            listOf(
+                AllowedAccessWindow(
+                    startHour = blockEnd / 60,
+                    startMinute = blockEnd % 60,
+                    endHour = blockStart / 60,
+                    endMinute = blockStart % 60
+                )
+            )
+        } else {
+            // Blocked during the day (e.g. 15:00 -> 18:00) => allowed before & after
+            buildList {
+                if (blockStart > 0) {
+                    add(
+                        AllowedAccessWindow(
+                            startHour = 0,
+                            startMinute = 0,
+                            endHour = blockStart / 60,
+                            endMinute = blockStart % 60
+                        )
+                    )
+                }
+                if (blockEnd < 23 * 60 + 59) {
+                    add(
+                        AllowedAccessWindow(
+                            startHour = blockEnd / 60,
+                            startMinute = blockEnd % 60,
+                            endHour = 23,
+                            endMinute = 59
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns booleans ordered [Sun, Mon, Tue, Wed, Thu, Fri, Sat] matching Huawei DN8245V-56 checkboxes.
+     */
+    fun toSunToSatFlags(days: Set<Int>): List<Boolean> = listOf(
+        Calendar.SUNDAY in days,
+        Calendar.MONDAY in days,
+        Calendar.TUESDAY in days,
+        Calendar.WEDNESDAY in days,
+        Calendar.THURSDAY in days,
+        Calendar.FRIDAY in days,
+        Calendar.SATURDAY in days
+    )
+
+    fun allowedWindowsSummaryAr(schedule: DeviceSchedule): String {
+        val windows = toAllowedAccessWindows(schedule)
+        if (windows.isEmpty()) return "غير صالح"
+        return windows.joinToString(" و ") {
+            "${formatTime(it.startHour, it.startMinute)}←${formatTime(it.endHour, it.endMinute)}"
+        }
     }
 
     /**
@@ -139,8 +230,16 @@ class DeviceScheduleStore(context: Context) {
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val mac = RouterSecurityHelper.normalizeMac(obj.optString("macAddress"))
-                    if (!RouterSecurityHelper.isValidMacAddress(mac)) continue
+                    val scope = obj.optString("applyScope", DeviceSchedule.SCOPE_SPECIFIED)
+                        .takeIf { it == DeviceSchedule.SCOPE_ALL || it == DeviceSchedule.SCOPE_SPECIFIED }
+                        ?: DeviceSchedule.SCOPE_SPECIFIED
+                    val macRaw = RouterSecurityHelper.normalizeMac(obj.optString("macAddress"))
+                    val mac = if (scope == DeviceSchedule.SCOPE_ALL) {
+                        DeviceSchedule.ALL_DEVICES_MAC
+                    } else {
+                        if (!RouterSecurityHelper.isValidMacAddress(macRaw)) continue
+                        macRaw
+                    }
                     val daysArr = obj.optJSONArray("daysOfWeek")
                     val days = if (daysArr != null && daysArr.length() > 0) {
                         (0 until daysArr.length()).map { daysArr.optInt(it) }.filter { it in 1..7 }.toSet()
@@ -150,7 +249,9 @@ class DeviceScheduleStore(context: Context) {
                     add(
                         DeviceSchedule(
                             id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
-                            deviceName = obj.optString("deviceName").ifBlank { mac },
+                            deviceName = obj.optString("deviceName").ifBlank {
+                                if (scope == DeviceSchedule.SCOPE_ALL) "كل الأجهزة" else mac
+                            },
                             macAddress = mac,
                             blockHour = obj.optInt("blockHour", 23).coerceIn(0, 23),
                             blockMinute = obj.optInt("blockMinute", 0).coerceIn(0, 59),
@@ -158,9 +259,12 @@ class DeviceScheduleStore(context: Context) {
                             unblockMinute = obj.optInt("unblockMinute", 0).coerceIn(0, 59),
                             daysOfWeek = days,
                             enabled = obj.optBoolean("enabled", true),
+                            applyScope = scope,
                             lastAction = obj.optString("lastAction").takeIf { it.isNotBlank() && it != "null" },
                             lastExecutedAt = obj.optString("lastExecutedAt").takeIf { it.isNotBlank() && it != "null" },
-                            lastStatusMessage = obj.optString("lastStatusMessage").takeIf { it.isNotBlank() && it != "null" }
+                            lastStatusMessage = obj.optString("lastStatusMessage").takeIf { it.isNotBlank() && it != "null" },
+                            routerSyncedAt = obj.optString("routerSyncedAt").takeIf { it.isNotBlank() && it != "null" },
+                            routerSyncNote = obj.optString("routerSyncNote").takeIf { it.isNotBlank() && it != "null" }
                         )
                     )
                 }
@@ -175,20 +279,24 @@ class DeviceScheduleStore(context: Context) {
         for (item in list) {
             val daysArr = JSONArray()
             item.daysOfWeek.sorted().forEach { daysArr.put(it) }
+            val macToSave = if (item.isAllDevices) DeviceSchedule.ALL_DEVICES_MAC else RouterSecurityHelper.normalizeMac(item.macAddress)
             arr.put(
                 JSONObject()
                     .put("id", item.id)
                     .put("deviceName", item.deviceName)
-                    .put("macAddress", RouterSecurityHelper.normalizeMac(item.macAddress))
+                    .put("macAddress", macToSave)
                     .put("blockHour", item.blockHour)
                     .put("blockMinute", item.blockMinute)
                     .put("unblockHour", item.unblockHour)
                     .put("unblockMinute", item.unblockMinute)
                     .put("daysOfWeek", daysArr)
                     .put("enabled", item.enabled)
+                    .put("applyScope", item.applyScope)
                     .put("lastAction", item.lastAction ?: JSONObject.NULL)
                     .put("lastExecutedAt", item.lastExecutedAt ?: JSONObject.NULL)
                     .put("lastStatusMessage", item.lastStatusMessage ?: JSONObject.NULL)
+                    .put("routerSyncedAt", item.routerSyncedAt ?: JSONObject.NULL)
+                    .put("routerSyncNote", item.routerSyncNote ?: JSONObject.NULL)
             )
         }
         prefs.edit().putString(KEY_SCHEDULES, arr.toString()).apply()

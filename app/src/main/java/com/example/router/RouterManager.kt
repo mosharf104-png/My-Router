@@ -1239,11 +1239,21 @@ class RouterManager(private val context: Context) {
         RouterSecurityHelper.loadCredentials(context, _gatewayIp.value)
 
     fun upsertDeviceSchedule(schedule: DeviceSchedule) {
-        val normMac = RouterSecurityHelper.normalizeMac(schedule.macAddress)
-        if (!RouterSecurityHelper.isValidMacAddress(normMac)) return
-        val normalized = schedule.copy(macAddress = normMac)
+        val normalized = if (schedule.isAllDevices) {
+            schedule.copy(
+                macAddress = DeviceSchedule.ALL_DEVICES_MAC,
+                deviceName = schedule.deviceName.ifBlank { "كل الأجهزة" }
+            )
+        } else {
+            val normMac = RouterSecurityHelper.normalizeMac(schedule.macAddress)
+            if (!RouterSecurityHelper.isValidMacAddress(normMac)) return
+            schedule.copy(macAddress = normMac)
+        }
         val current = _deviceSchedules.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == normalized.id || RouterSecurityHelper.normalizeMac(it.macAddress) == normMac }
+        val idx = current.indexOfFirst {
+            it.id == normalized.id ||
+                (!normalized.isAllDevices && !it.isAllDevices && RouterSecurityHelper.normalizeMac(it.macAddress) == normalized.macAddress)
+        }
         if (idx >= 0) current[idx] = normalized else current.add(normalized)
         _deviceSchedules.value = current
         deviceScheduleStore.saveAll(current)
@@ -1273,6 +1283,20 @@ class RouterManager(private val context: Context) {
                     lastAction = action,
                     lastExecutedAt = ts,
                     lastStatusMessage = statusMessage
+                )
+            } else it
+        }
+        _deviceSchedules.value = updated
+        deviceScheduleStore.saveAll(updated)
+    }
+
+    fun recordScheduleRouterSync(scheduleId: String, note: String) {
+        val ts = timestampNow()
+        val updated = _deviceSchedules.value.map {
+            if (it.id == scheduleId) {
+                it.copy(
+                    routerSyncedAt = ts,
+                    routerSyncNote = note
                 )
             } else it
         }

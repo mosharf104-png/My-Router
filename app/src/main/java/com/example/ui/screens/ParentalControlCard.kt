@@ -84,8 +84,8 @@ fun ParentalControlCard(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (schedules.isEmpty()) "تحكم كامل ومواعيد بالساعة من داخل البرنامج"
-                            else "${schedules.count { it.enabled }} جدول نشط من ${schedules.size}",
+                            text = if (schedules.isEmpty()) "حفظ المواعيد داخل الراوتر لتعمل بدون التطبيق"
+                            else "${schedules.count { it.enabled }} جدول نشط • ${schedules.count { it.routerSyncedAt != null }} محفوظ بالراوتر",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -118,10 +118,7 @@ fun ParentalControlCard(
                 ) {
                     Icon(Icons.Default.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                     Text(
-                        text = buildString {
-                            append(probeState.statusNote)
-                            append(" يعمل التطبيق تلقائيًا أثناء فتحه واتصاله بواي فاي الراوتر لتنفيذ الحظر والفتح في موعدهما الفعلي.")
-                        },
+                        text = probeState.statusNote,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -130,7 +127,7 @@ fun ParentalControlCard(
 
             if (schedules.isEmpty()) {
                 Text(
-                    text = "لا توجد مواعيد محفوظة بعد. أضف موعدًا لتحديد ساعة الحظر وساعة الفتح التلقائي لأي جهاز.",
+                    text = "لا توجد مواعيد محفوظة بعد. أضف موعدًا لتحديد وقت الحظر/الفتح ثم اضغط «حفظ بالراوتر» ليعمل تلقائيًا بدون ما يكون التطبيق مفتوحًا.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -138,7 +135,8 @@ fun ParentalControlCard(
                 val now = Calendar.getInstance()
                 schedules.forEach { schedule ->
                     val shouldBlock = DeviceScheduleEvaluator.shouldBeBlockedNow(schedule, now)
-                    val actuallyBlocked = macState.isMacBlocked(schedule.macAddress)
+                    val actuallyBlocked = !schedule.isAllDevices && macState.isMacBlocked(schedule.macAddress)
+                    val allowedSummary = DeviceScheduleEvaluator.allowedWindowsSummaryAr(schedule)
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                         shape = RoundedCornerShape(12.dp),
@@ -162,7 +160,7 @@ fun ParentalControlCard(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = schedule.macAddress,
+                                        text = if (schedule.isAllDevices) "النطاق: كل الأجهزة" else schedule.macAddress,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -194,16 +192,31 @@ fun ParentalControlCard(
                                         color = if (!schedule.enabled) MaterialTheme.colorScheme.onSurfaceVariant else if (shouldBlock) StatusOffline else StatusOnline
                                     )
                                 }
-                                Surface(
-                                    color = if (actuallyBlocked) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text(
-                                        text = if (actuallyBlocked) "بالراوتر: محظور" else "بالراوتر: مفتوح",
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (actuallyBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                if (schedule.routerSyncedAt != null) {
+                                    Surface(
+                                        color = StatusOnline.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "محفوظ بالراوتر • ${schedule.routerSyncedAt}",
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = StatusOnline
+                                        )
+                                    }
+                                } else if (!schedule.isAllDevices) {
+                                    Surface(
+                                        color = if (actuallyBlocked) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = if (actuallyBlocked) "بالراوتر: محظور" else "بالراوتر: مفتوح",
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (actuallyBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
 
@@ -211,6 +224,11 @@ fun ParentalControlCard(
                                 text = "${DeviceScheduleEvaluator.windowDescriptionAr(schedule)} • ${DeviceScheduleEvaluator.daysSummaryAr(schedule.daysOfWeek)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "مسموح بالنت على الراوتر: $allowedSummary",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
                             )
                             Text(
                                 text = DeviceScheduleEvaluator.nextActionHintAr(schedule, now) +
@@ -224,22 +242,41 @@ fun ParentalControlCard(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                FilledTonalButton(
+                                Button(
                                     onClick = {
                                         if (!actionStatus.isBusy) {
                                             coroutineScope.launch {
-                                                showToast(sessionEngine.applyScheduleNow(schedule))
+                                                showToast(sessionEngine.syncScheduleToRouterNativeParentalControl(schedule))
                                             }
                                         }
                                     },
                                     enabled = !actionStatus.isBusy && schedule.enabled,
-                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("schedule_apply_${schedule.macAddress}"),
+                                    modifier = Modifier.weight(1.2f).heightIn(min = 48.dp).testTag("schedule_sync_router_${schedule.macAddress}"),
                                     shape = RoundedCornerShape(10.dp),
                                     contentPadding = PaddingValues(horizontal = 8.dp)
                                 ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.Router, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("تطبيق الآن", maxLines = 1, softWrap = false)
+                                    Text("حفظ بالراوتر", maxLines = 1, softWrap = false)
+                                }
+                                if (!schedule.isAllDevices) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            if (!actionStatus.isBusy) {
+                                                coroutineScope.launch {
+                                                    showToast(sessionEngine.applyScheduleNow(schedule))
+                                                }
+                                            }
+                                        },
+                                        enabled = !actionStatus.isBusy && schedule.enabled,
+                                        modifier = Modifier.weight(0.9f).heightIn(min = 48.dp).testTag("schedule_apply_${schedule.macAddress}"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp)
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text("فوري", maxLines = 1, softWrap = false)
+                                    }
                                 }
                                 IconButton(
                                     onClick = {
@@ -273,16 +310,16 @@ fun ParentalControlCard(
                 ) {
                     Icon(Icons.Default.AddAlarm, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("إضافة موعد حظر/فتح", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    Text("إضافة موعد جديد", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
-                if (probeState.nativeSupported) {
-                    OutlinedButton(
-                        onClick = { onOpenFallbackPage(RouterPageTarget.PARENTAL_CONTROL) },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(Icons.Default.OpenInBrowser, contentDescription = "صفحة الراوتر الأصلية", modifier = Modifier.size(18.dp))
-                    }
+                OutlinedButton(
+                    onClick = { onOpenFallbackPage(RouterPageTarget.PARENTAL_CONTROL) },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("parental_open_router_page_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(Icons.Default.OpenInBrowser, contentDescription = "فتح صفحة الرقابة الأبوية بالراوتر", modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("صفحة الراوتر", maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -336,11 +373,20 @@ fun DeviceScheduleDialog(
     onDismiss: () -> Unit,
     onSave: (DeviceSchedule) -> Unit
 ) {
+    var applyScope by remember {
+        mutableStateOf(
+            if (preselectedDevice != null) DeviceSchedule.SCOPE_SPECIFIED
+            else initial?.applyScope ?: DeviceSchedule.SCOPE_SPECIFIED
+        )
+    }
     var deviceName by remember {
         mutableStateOf(initial?.deviceName ?: preselectedDevice?.name ?: "")
     }
     var macInput by remember {
-        mutableStateOf(initial?.macAddress ?: preselectedDevice?.macAddress ?: "")
+        mutableStateOf(
+            if (initial?.isAllDevices == true) ""
+            else initial?.macAddress ?: preselectedDevice?.macAddress ?: ""
+        )
     }
     var blockHour by remember { mutableIntStateOf(initial?.blockHour ?: 23) }
     var blockMinute by remember { mutableIntStateOf(initial?.blockMinute ?: 0) }
@@ -362,7 +408,27 @@ fun DeviceScheduleDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (initial == null && preselectedDevice == null && devices.isNotEmpty()) {
+                Text("تطبيق الموعد على:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = applyScope == DeviceSchedule.SCOPE_SPECIFIED,
+                        onClick = { applyScope = DeviceSchedule.SCOPE_SPECIFIED; errorMsg = null },
+                        label = { Text("جهاز محدد") },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    )
+                    FilterChip(
+                        selected = applyScope == DeviceSchedule.SCOPE_ALL,
+                        onClick = {
+                            applyScope = DeviceSchedule.SCOPE_ALL
+                            if (deviceName.isBlank()) deviceName = "كل الأجهزة"
+                            errorMsg = null
+                        },
+                        label = { Text("كل الأجهزة") },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    )
+                }
+
+                if (applyScope == DeviceSchedule.SCOPE_SPECIFIED && initial == null && preselectedDevice == null && devices.isNotEmpty()) {
                     Text("اختر جهازًا متصلًا:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -386,22 +452,30 @@ fun DeviceScheduleDialog(
                 OutlinedTextField(
                     value = deviceName,
                     onValueChange = { deviceName = it },
-                    label = { Text("اسم الجهاز") },
+                    label = { Text(if (applyScope == DeviceSchedule.SCOPE_ALL) "وصف الموعد" else "اسم الجهاز") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("schedule_name_input"),
                     shape = RoundedCornerShape(10.dp)
                 )
-                OutlinedTextField(
-                    value = macInput,
-                    onValueChange = { macInput = it; errorMsg = null },
-                    label = { Text("عنوان MAC") },
-                    placeholder = { Text("AA:BB:CC:DD:EE:FF") },
-                    singleLine = true,
-                    isError = errorMsg != null,
-                    supportingText = errorMsg?.let { { Text(it) } },
-                    modifier = Modifier.fillMaxWidth().testTag("schedule_mac_input"),
-                    shape = RoundedCornerShape(10.dp)
-                )
+                if (applyScope == DeviceSchedule.SCOPE_SPECIFIED) {
+                    OutlinedTextField(
+                        value = macInput,
+                        onValueChange = { macInput = it; errorMsg = null },
+                        label = { Text("عنوان MAC") },
+                        placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                        singleLine = true,
+                        isError = errorMsg != null,
+                        supportingText = errorMsg?.let { { Text(it) } },
+                        modifier = Modifier.fillMaxWidth().testTag("schedule_mac_input"),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                } else if (errorMsg != null) {
+                    Text(
+                        text = errorMsg.orEmpty(),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
 
                 // Quick time presets
                 Text("قوالب جاهزة:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -463,35 +537,48 @@ fun DeviceScheduleDialog(
                 }
 
                 val preview = DeviceSchedule(
-                    deviceName = deviceName.ifBlank { "الجهاز" },
-                    macAddress = macInput.ifBlank { "00:00:00:00:00:00" },
+                    deviceName = deviceName.ifBlank { if (applyScope == DeviceSchedule.SCOPE_ALL) "كل الأجهزة" else "الجهاز" },
+                    macAddress = if (applyScope == DeviceSchedule.SCOPE_ALL) DeviceSchedule.ALL_DEVICES_MAC else macInput.ifBlank { DeviceSchedule.ALL_DEVICES_MAC },
                     blockHour = blockHour,
                     blockMinute = blockMinute,
                     unblockHour = unblockHour,
                     unblockMinute = unblockMinute,
-                    daysOfWeek = selectedDays
+                    daysOfWeek = selectedDays,
+                    applyScope = applyScope
                 )
                 Surface(
                     color = StatusWarning.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "${DeviceScheduleEvaluator.windowDescriptionAr(preview)} • ${DeviceScheduleEvaluator.daysSummaryAr(selectedDays)}",
-                        modifier = Modifier.padding(8.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${DeviceScheduleEvaluator.windowDescriptionAr(preview)} • ${DeviceScheduleEvaluator.daysSummaryAr(selectedDays)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "على الراوتر (مسموح بالنت): ${DeviceScheduleEvaluator.allowedWindowsSummaryAr(preview)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val normMac = RouterSecurityHelper.normalizeMac(macInput)
-                    if (!RouterSecurityHelper.isValidMacAddress(normMac)) {
-                        errorMsg = "أدخل عنوان MAC صحيح مثل AA:BB:CC:DD:EE:FF"
-                        return@Button
+                    val isAll = applyScope == DeviceSchedule.SCOPE_ALL
+                    val normMac = if (isAll) {
+                        DeviceSchedule.ALL_DEVICES_MAC
+                    } else {
+                        val m = RouterSecurityHelper.normalizeMac(macInput)
+                        if (!RouterSecurityHelper.isValidMacAddress(m)) {
+                            errorMsg = "أدخل عنوان MAC صحيح مثل AA:BB:CC:DD:EE:FF"
+                            return@Button
+                        }
+                        m
                     }
                     if (blockHour == unblockHour && blockMinute == unblockMinute) {
                         errorMsg = "يجب أن تختلف ساعة الحظر عن ساعة الفتح"
@@ -500,7 +587,7 @@ fun DeviceScheduleDialog(
                     onSave(
                         DeviceSchedule(
                             id = initial?.id ?: UUID.randomUUID().toString(),
-                            deviceName = deviceName.trim().ifBlank { normMac },
+                            deviceName = deviceName.trim().ifBlank { if (isAll) "كل الأجهزة" else normMac },
                             macAddress = normMac,
                             blockHour = blockHour,
                             blockMinute = blockMinute,
@@ -508,9 +595,12 @@ fun DeviceScheduleDialog(
                             unblockMinute = unblockMinute,
                             daysOfWeek = selectedDays,
                             enabled = initial?.enabled ?: true,
+                            applyScope = applyScope,
                             lastAction = initial?.lastAction,
                             lastExecutedAt = initial?.lastExecutedAt,
-                            lastStatusMessage = initial?.lastStatusMessage
+                            lastStatusMessage = initial?.lastStatusMessage,
+                            routerSyncedAt = initial?.routerSyncedAt,
+                            routerSyncNote = initial?.routerSyncNote
                         )
                     )
                 },

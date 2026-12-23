@@ -2565,4 +2565,422 @@ object HuaweiJsScripts {
             })();
         """.trimIndent()
     }
+
+    /**
+     * Inspects Huawei DN8245V-56 native Parental Control page across all frames/iframes.
+     * Detects apply-scope radios, device table, time-period table, and form controls.
+     */
+    val INSPECT_PARENTAL_CONTROL_JS: String = """
+        (function() {
+            try {
+                $SHARED_DOM_HELPERS
+                var wins = [];
+                __gatherWins(window, wins, 0);
+                var macRe = /[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}/g;
+                var timeRe = /\b([01]?\d|2[0-3]):([0-5]\d)\s*[-~]\s*([01]?\d|2[0-3]):([0-5]\d)\b/g;
+
+                for (var wi = 0; wi < wins.length; wi++) {
+                    var d = wins[wi].document;
+                    if (!d || !d.body) continue;
+                    var url = String((d.location && d.location.href) || '').toLowerCase();
+                    var bodyText = String(d.body.innerText || d.body.textContent || '');
+                    var low = bodyText.toLowerCase();
+                    var hasMarker = url.indexOf('parentalctrl') >= 0 ||
+                        url.indexOf('parental') >= 0 ||
+                        low.indexOf('internet access time period') >= 0 ||
+                        (low.indexOf('parental control') >= 0 && (low.indexOf('apply on all devices') >= 0 || low.indexOf('time period') >= 0 || low.indexOf('start time') >= 0));
+                    if (!hasMarker) continue;
+
+                    var macs = [];
+                    var m;
+                    while ((m = macRe.exec(bodyText)) !== null) {
+                        var norm = m[0].replace(/-/g, ':').toUpperCase();
+                        if (macs.indexOf(norm) < 0) macs.push(norm);
+                    }
+                    var periods = [];
+                    var t;
+                    while ((t = timeRe.exec(bodyText)) !== null) {
+                        var p = t[0].replace(/\s+/g, '');
+                        if (periods.indexOf(p) < 0) periods.push(p);
+                    }
+                    var radios = d.querySelectorAll('input[type="radio"]');
+                    var hasTimeInputs = low.indexOf('start time') >= 0 && low.indexOf('end time') >= 0;
+                    var tables = d.querySelectorAll('table');
+                    var deviceRows = 0, timeRows = 0;
+                    for (var ti = 0; ti < tables.length; ti++) {
+                        var tbl = tables[ti];
+                        var hdr = String(tbl.innerText || '').toLowerCase();
+                        var rows = tbl.querySelectorAll('tr');
+                        if (hdr.indexOf('time period') >= 0 && hdr.indexOf('repeat') >= 0) {
+                            timeRows = Math.max(timeRows, Math.max(0, rows.length - 1));
+                        } else if (hdr.indexOf('device') >= 0 && hdr.indexOf('description') >= 0) {
+                            deviceRows = Math.max(deviceRows, Math.max(0, rows.length - 1));
+                        }
+                    }
+                    var newBtns = d.querySelectorAll('input[value="New" i], button[id*="New" i], input[id*="New" i]');
+                    return JSON.stringify({
+                        found: true,
+                        url: (d.location && d.location.href) || '',
+                        title: d.title || '',
+                        hasScopeRadios: radios.length >= 2,
+                        hasTimeInputs: hasTimeInputs,
+                        hasUrlFilter: low.indexOf('enable website filter') >= 0,
+                        newButtonsCount: newBtns.length,
+                        deviceRowsCount: Math.max(deviceRows, macs.length),
+                        timeRowsCount: Math.max(timeRows, periods.length),
+                        macs: macs,
+                        periods: periods
+                    });
+                }
+                return JSON.stringify({ found: false });
+            } catch (e) {
+                return JSON.stringify({ found: false, error: String(e) });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Clicks Security -> Parental Control in Huawei DN8245V-56 sidebar menu when direct URL fails.
+     */
+    val OPEN_PARENTAL_MENU_JS: String = """
+        (function() {
+            try {
+                $SHARED_DOM_HELPERS
+                var wins = [];
+                __gatherWins(window, wins, 0);
+                function findAndClick(doc, matcher) {
+                    var els = doc.querySelectorAll('a, div, span, li, td');
+                    for (var i = 0; i < els.length; i++) {
+                        var el = els[i];
+                        if (el.children && el.children.length > 2) continue;
+                        var txt = String(el.innerText || el.textContent || '').trim().toLowerCase();
+                        if (matcher(txt)) {
+                            el.click();
+                            return txt;
+                        }
+                    }
+                    return null;
+                }
+                for (var wi = 0; wi < wins.length; wi++) {
+                    var d = wins[wi].document;
+                    if (!d) continue;
+                    var clickedP = findAndClick(d, function(t) { return t === 'parental control' || t.indexOf('parental control') >= 0; });
+                    if (clickedP) return JSON.stringify({ ok: true, step: 'parental', label: clickedP });
+                }
+                for (var wi2 = 0; wi2 < wins.length; wi2++) {
+                    var d2 = wins[wi2].document;
+                    if (!d2) continue;
+                    var clickedS = findAndClick(d2, function(t) { return t === 'security'; });
+                    if (clickedS) return JSON.stringify({ ok: true, step: 'security', label: clickedS });
+                }
+                return JSON.stringify({ ok: false, reason: 'menu_item_not_found' });
+            } catch (e) {
+                return JSON.stringify({ ok: false, reason: String(e) });
+            }
+        })();
+    """.trimIndent()
+
+    /**
+     * Selects "Apply on all devices" or "Apply on specified devices" radio on Huawei DN8245V-56 Parental Control.
+     */
+    fun buildApplyNativeParentalScopeScript(applyAll: Boolean): String {
+        val flag = if (applyAll) "true" else "false"
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var wins = [];
+                    __gatherWins(window, wins, 0);
+                    var wantAll = $flag;
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var w = wins[wi], d = w.document;
+                        if (!d || !d.body) continue;
+                        var radios = d.querySelectorAll('input[type="radio"]');
+                        for (var ri = 0; ri < radios.length; ri++) {
+                            var r = radios[ri];
+                            var lbl = '';
+                            if (r.parentElement) lbl += ' ' + String(r.parentElement.innerText || r.parentElement.textContent || '');
+                            if (r.id) {
+                                var lblEl = d.querySelector('label[for="' + r.id + '"]');
+                                if (lblEl) lbl += ' ' + String(lblEl.innerText || '');
+                            }
+                            lbl = (lbl + ' ' + (r.id || '') + ' ' + (r.value || '')).toLowerCase();
+                            var isAll = lbl.indexOf('all device') >= 0 || lbl.indexOf('all_dev') >= 0 || r.id === 'RadioAll' || r.value === 'All';
+                            var isSpec = lbl.indexOf('specified device') >= 0 || lbl.indexOf('specific') >= 0 || r.id === 'RadioSpecified';
+                            if ((wantAll && isAll) || (!wantAll && isSpec)) {
+                                if (!r.checked) {
+                                    r.click();
+                                    r.checked = true;
+                                    r.dispatchEvent(new w.Event('change', { bubbles: true }));
+                                }
+                                return JSON.stringify({ ok: true, matched: wantAll ? 'all' : 'specified', id: r.id || '' });
+                            }
+                        }
+                    }
+                    return JSON.stringify({ ok: false, reason: 'scope_radio_not_found' });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, reason: String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Adds a device MAC + description in the Device section of Huawei DN8245V-56 Parental Control.
+     */
+    fun buildAddNativeParentalDeviceScript(mac: String, description: String): String {
+        val safeMac = RouterSecurityHelper.quoteForJs(RouterSecurityHelper.normalizeMac(mac))
+        val safeDesc = RouterSecurityHelper.quoteForJs(description.take(30))
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var wins = [];
+                    __gatherWins(window, wins, 0);
+                    var targetMac = $safeMac.toUpperCase();
+                    var descVal = $safeDesc;
+
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var w = wins[wi], d = w.document;
+                        if (!d || !d.body) continue;
+                        var bodyText = String(d.body.innerText || '');
+                        if (bodyText.toLowerCase().indexOf('parental control') < 0 &&
+                            String((d.location && d.location.href) || '').toLowerCase().indexOf('parental') < 0) continue;
+
+                        if (bodyText.toUpperCase().replace(/-/g, ':').indexOf(targetMac) >= 0) {
+                            return JSON.stringify({ ok: true, alreadyExists: true });
+                        }
+
+                        // Find Device section "New" button (typically first New button before Time Period)
+                        var newBtn = d.querySelector('#Newbutton, #btnNewDevice, input[id*="New" i], button[id*="New" i], input[value="New" i]');
+                        if (newBtn && __isBtnEnabled(newBtn, w)) {
+                            newBtn.click();
+                        }
+
+                        // Try selecting MAC from dropdown or typing into MAC input
+                        var sel = d.querySelector('select[id*="Mac" i], select[id*="Dev" i], select[name*="Mac" i], select[name*="Dev" i]');
+                        var filledMac = false;
+                        if (sel && sel.options) {
+                            for (var oi = 0; oi < sel.options.length; oi++) {
+                                var optTxt = (String(sel.options[oi].value || '') + ' ' + String(sel.options[oi].text || '')).toUpperCase().replace(/-/g, ':');
+                                if (optTxt.indexOf(targetMac) >= 0) {
+                                    sel.selectedIndex = oi;
+                                    sel.dispatchEvent(new w.Event('change', { bubbles: true }));
+                                    filledMac = true;
+                                    break;
+                                }
+                            }
+                            if (!filledMac) {
+                                for (var oi2 = 0; oi2 < sel.options.length; oi2++) {
+                                    var mt = String(sel.options[oi2].text || '').toLowerCase();
+                                    if (mt.indexOf('manual') >= 0 || mt.indexOf('custom') >= 0) {
+                                        sel.selectedIndex = oi2;
+                                        sel.dispatchEvent(new w.Event('change', { bubbles: true }));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!filledMac) {
+                            var macInput = d.querySelector('#MacAddr, #SourceMACAddress, input[id*="Mac" i][type="text"], input[name*="Mac" i][type="text"]');
+                            if (macInput && !macInput.disabled) {
+                                __setInputVal(macInput, w, targetMac);
+                                filledMac = true;
+                            }
+                        }
+                        if (!filledMac) {
+                            return JSON.stringify({ ok: false, reason: 'device_mac_control_not_found' });
+                        }
+                        var descInput = d.querySelector('#Description, #DevDesc, input[id*="Desc" i][type="text"], input[name*="Desc" i][type="text"]');
+                        if (descInput && !descInput.disabled && descVal) {
+                            __setInputVal(descInput, w, descVal);
+                        }
+                        // Click first visible Apply button near device form
+                        var applyBtns = d.querySelectorAll('#btnApply_ex, #btnApply, input[value="Apply" i], button');
+                        for (var ab = 0; ab < applyBtns.length; ab++) {
+                            var b = applyBtns[ab];
+                            var lbl = String(b.value || b.innerText || b.textContent || '').trim().toLowerCase();
+                            if (lbl === 'apply' && __isBtnEnabled(b, w)) {
+                                b.click();
+                                return JSON.stringify({ ok: true, submitted: true, method: 'click:' + (b.id || 'apply') });
+                            }
+                        }
+                        return JSON.stringify({ ok: false, reason: 'device_apply_button_not_found' });
+                    }
+                    return JSON.stringify({ ok: false, reason: 'parental_page_not_found' });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, reason: String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Opens the "Internet Access Time Period" New form on Huawei DN8245V-56 Parental Control,
+     * fills Start Time (HH:MM), End Time (HH:MM), Everyday or Sun..Sat checkboxes, and clicks Apply.
+     */
+    fun buildAddNativeParentalTimeWindowScript(
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int,
+        everyday: Boolean,
+        sunToSat: List<Boolean>
+    ): String {
+        val sh = String.format(java.util.Locale.US, "%02d", startHour.coerceIn(0, 23))
+        val sm = String.format(java.util.Locale.US, "%02d", startMinute.coerceIn(0, 59))
+        val eh = String.format(java.util.Locale.US, "%02d", endHour.coerceIn(0, 23))
+        val em = String.format(java.util.Locale.US, "%02d", endMinute.coerceIn(0, 59))
+        val allDaysJs = if (everyday) "true" else "false"
+        val daysArrJs = (0..6).joinToString(",") { idx -> if (sunToSat.getOrNull(idx) == true) "true" else "false" }
+
+        return """
+            (function() {
+                try {
+                    $SHARED_DOM_HELPERS
+                    var wins = [];
+                    __gatherWins(window, wins, 0);
+                    var sh = '$sh', sm = '$sm', eh = '$eh', em = '$em';
+                    var everyday = $allDaysJs;
+                    var daysFlags = [$daysArrJs]; // [Sun, Mon, Tue, Wed, Thu, Fri, Sat]
+                    var dayTokens = [
+                        ['sun'], ['mon'], ['tue', 'tues'], ['wed'], ['thu', 'thur'], ['fri'], ['sat']
+                    ];
+
+                    function findRowByLabel(doc, labelText) {
+                        var rows = doc.querySelectorAll('tr');
+                        for (var i = 0; i < rows.length; i++) {
+                            var txt = String(rows[i].innerText || '').toLowerCase();
+                            if (txt.indexOf(labelText) >= 0) return rows[i];
+                        }
+                        return null;
+                    }
+
+                    for (var wi = 0; wi < wins.length; wi++) {
+                        var w = wins[wi], d = w.document;
+                        if (!d || !d.body) continue;
+                        var bodyLow = String(d.body.innerText || '').toLowerCase();
+                        if (bodyLow.indexOf('time period') < 0 && bodyLow.indexOf('start time') < 0) continue;
+
+                        // Ensure Time Period form is visible; click New button associated with Time Period if needed
+                        var startRow = findRowByLabel(d, 'start time');
+                        var endRow = findRowByLabel(d, 'end time');
+                        if (!startRow || !endRow) {
+                            var allNew = d.querySelectorAll('input[value="New" i], button');
+                            for (var nb = 0; nb < allNew.length; nb++) {
+                                var btn = allNew[nb];
+                                var lbl = String(btn.value || btn.innerText || btn.textContent || '').trim().toLowerCase();
+                                if (lbl !== 'new' || !__isBtnEnabled(btn, w)) continue;
+                                // Walk up to check if near "Internet Access Time Period"
+                                var ctx = '';
+                                var cur = btn;
+                                for (var up = 0; up < 5 && cur; up++) {
+                                    ctx += ' ' + String(cur.innerText || '').toLowerCase();
+                                    cur = cur.parentElement;
+                                }
+                                if (ctx.indexOf('time period') >= 0 && ctx.indexOf('website filter') < 0) {
+                                    btn.click();
+                                    break;
+                                }
+                            }
+                            startRow = findRowByLabel(d, 'start time');
+                            endRow = findRowByLabel(d, 'end time');
+                        }
+
+                        // Check & uncheck Whole day checkbox if checked
+                        var wholeRow = findRowByLabel(d, 'whole day');
+                        if (wholeRow) {
+                            var wCb = wholeRow.querySelector('input[type="checkbox"]');
+                            if (wCb && wCb.checked) wCb.click();
+                        }
+
+                        // Fill Start Time HH:MM & End Time HH:MM
+                        var sInputs = startRow ? startRow.querySelectorAll('input[type="text"], input:not([type]), input[type="number"]') : [];
+                        var eInputs = endRow ? endRow.querySelectorAll('input[type="text"], input:not([type]), input[type="number"]') : [];
+
+                        if (sInputs.length < 2) {
+                            var hs = d.querySelector('#StartHour, #StartTimeHour, input[id*="StartHour" i], input[name*="StartHour" i]');
+                            var ms = d.querySelector('#StartMinute, #StartTimeMin, input[id*="StartMin" i], input[name*="StartMin" i]');
+                            if (hs && ms) sInputs = [hs, ms];
+                        }
+                        if (eInputs.length < 2) {
+                            var he = d.querySelector('#EndHour, #EndTimeHour, input[id*="EndHour" i], input[name*="EndHour" i]');
+                            var me = d.querySelector('#EndMinute, #EndTimeMin, input[id*="EndMin" i], input[name*="EndMin" i]');
+                            if (he && me) eInputs = [he, me];
+                        }
+                        if (sInputs.length < 2 || eInputs.length < 2) {
+                            return JSON.stringify({ ok: false, reason: 'time_inputs_not_found', sLen: sInputs.length, eLen: eInputs.length });
+                        }
+
+                        __setInputVal(sInputs[0], w, sh);
+                        __setInputVal(sInputs[1], w, sm);
+                        __setInputVal(eInputs[0], w, eh);
+                        __setInputVal(eInputs[1], w, em);
+
+                        // Configure Everyday / Repeat days checkboxes
+                        var everyRow = findRowByLabel(d, 'everyday');
+                        var everyCb = everyRow ? everyRow.querySelector('input[type="checkbox"]') : d.querySelector('#Everyday, input[id*="Everyday" i]');
+                        if (everyCb) {
+                            if (!!everyCb.checked !== everyday) {
+                                everyCb.click();
+                            }
+                        }
+                        if (!everyday) {
+                            var cbs = d.querySelectorAll('input[type="checkbox"]');
+                            for (var ci = 0; ci < cbs.length; ci++) {
+                                var cb = cbs[ci];
+                                if (cb === everyCb) continue;
+                                var meta = ((cb.id || '') + ' ' + (cb.name || '') + ' ' +
+                                    (cb.nextSibling && cb.nextSibling.textContent ? cb.nextSibling.textContent : '') + ' ' +
+                                    (cb.parentElement ? cb.parentElement.innerText || '' : '')).toLowerCase();
+                                for (var di = 0; di < dayTokens.length; di++) {
+                                    var matchedDay = false;
+                                    for (var tk = 0; tk < dayTokens[di].length; tk++) {
+                                        var tok = dayTokens[di][tk];
+                                        if (meta.indexOf(tok) >= 0) { matchedDay = true; break; }
+                                    }
+                                    if (matchedDay && (meta.length < 30 || (cb.id || '').toLowerCase().indexOf(dayTokens[di][0]) >= 0)) {
+                                        if (!!cb.checked !== daysFlags[di]) {
+                                            cb.click();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Click Apply button inside Time form (prefer button closest to Start/End Time)
+                        var applyBtn = null;
+                        var scopeNode = endRow || startRow;
+                        for (var lv = 0; lv < 5 && scopeNode && !applyBtn; lv++) {
+                            var cand = scopeNode.querySelectorAll('input[value="Apply" i], button[id*="Apply" i], input[id*="Apply" i], button');
+                            for (var cbi = 0; cbi < cand.length; cbi++) {
+                                var b2 = cand[cbi];
+                                var t2 = String(b2.value || b2.innerText || b2.textContent || '').trim().toLowerCase();
+                                if (t2 === 'apply' && __isBtnEnabled(b2, w)) {
+                                    applyBtn = b2;
+                                    break;
+                                }
+                            }
+                            scopeNode = scopeNode.parentElement;
+                        }
+                        if (!applyBtn) {
+                            return JSON.stringify({ ok: false, reason: 'time_apply_button_not_found' });
+                        }
+                        applyBtn.click();
+                        return JSON.stringify({
+                            ok: true,
+                            submitted: true,
+                            window: sh + ':' + sm + '-' + eh + ':' + em,
+                            everyday: everyday,
+                            method: 'click:' + (applyBtn.id || 'apply')
+                        });
+                    }
+                    return JSON.stringify({ ok: false, reason: 'parental_time_section_not_found' });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, reason: String(e) });
+                }
+            })();
+        """.trimIndent()
+    }
 }
