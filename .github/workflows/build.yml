@@ -24,11 +24,18 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
-    - name: Generate debug keystore if missing
+    - name: Restore or generate debug keystore and print SHA-1
+      env:
+        DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
       run: |
-        if [ ! -f debug.keystore ]; then
+        if [ -n "$DEBUG_KEYSTORE_BASE64" ] && [ ! -f debug.keystore ]; then
+          echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+          echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+        elif [ ! -f debug.keystore ]; then
           keytool -genkeypair -alias androiddebugkey -keypass android -keystore debug.keystore -storepass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+          echo "::warning::Generated a temporary debug.keystore. For permanent Google Sign-In, save a persistent keystore in GitHub Secret DEBUG_KEYSTORE_BASE64 and add its SHA-1 to Firebase Console."
         fi
+        keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" | tee -a "$GITHUB_STEP_SUMMARY" || true
 
     - name: Restore google-services.json from secret if missing
       env:

@@ -3,7 +3,10 @@ package com.example.analytics
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
+import java.security.MessageDigest
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -48,6 +51,49 @@ object GoogleAuthHelper {
         FirebaseApp.getApps(appCtx).isNotEmpty()
     } catch (_: Exception) {
         false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getSigningSha1(context: Context): String? = try {
+        val pm = context.packageManager
+        val pkg = context.packageName
+        val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = info.signingInfo ?: return null
+            val sigs = if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+            sigs?.firstOrNull()?.toByteArray()
+        } else {
+            val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+            info.signatures?.firstOrNull()?.toByteArray()
+        } ?: return null
+        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+        digest.joinToString(":") { "%02X".format(it) }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun formatGoogleSignInError(context: Context, errMsg: String?): String {
+        val low = errMsg.orEmpty().lowercase()
+        val isShaOrConfigError = low.contains("28444") ||
+            low.contains("developer console") ||
+            low.contains("cannot find a matching credential") ||
+            low.contains("api exception: 10") ||
+            low.contains("code: 10") ||
+            low.contains("sha") ||
+            low.contains("reauth failed")
+        if (isShaOrConfigError) {
+            val sha1 = getSigningSha1(context)
+            return if (sha1 != null) {
+                "شهادة توقيع هذه النسخة غير مسجّلة في Firebase.\nأضف بصمة SHA-1 التالية في Firebase Console ← Project settings ← Your apps:\n$sha1"
+            } else {
+                "شهادة توقيع هذه النسخة (SHA-1) غير مسجّلة في Firebase Console."
+            }
+        }
+        return errMsg?.takeIf { it.isNotBlank() } ?: "فشل تسجيل الدخول بحساب Google."
     }
 
     fun attemptAutoSignIn(
@@ -151,13 +197,23 @@ object GoogleAuthHelper {
                     onAuthError("نوع بيانات الاعتماد غير متوقع.")
                 }
             } catch (e: GetCredentialCancellationException) {
-                Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-                onAuthCancelled()
+                val msg = e.message.orEmpty()
+                Log.w("Auth", "Google Sign-In flow cancelled or dismissed: $msg", e)
+                val low = msg.lowercase()
+                val isConfigFailure = low.contains("28444") ||
+                    low.contains("developer console") ||
+                    low.contains("reauth failed") ||
+                    low.contains("api exception: 10")
+                if (isConfigFailure) {
+                    onAuthError(formatGoogleSignInError(context, msg))
+                } else {
+                    onAuthCancelled()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("Auth", "Google Sign-In failed", e)
-                onAuthError(e.localizedMessage ?: "فشل تسجيل الدخول بحساب Google.")
+                onAuthError(formatGoogleSignInError(context, e.localizedMessage ?: e.message))
             }
         }
     }
