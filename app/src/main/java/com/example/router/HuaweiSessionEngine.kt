@@ -315,6 +315,16 @@ class HuaweiSessionEngine(
                         }
                     }
                 }
+
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView?,
+                    handler: android.webkit.HttpAuthHandler?,
+                    host: String?,
+                    realm: String?
+                ) {
+                    routerManager.logMessage("الراوتر يطلب مصادقة HTTP Basic Auth على ${host.orEmpty()} (${realm.orEmpty()})")
+                    handler?.cancel()
+                }
             }
 
             webView = this
@@ -611,6 +621,12 @@ class HuaweiSessionEngine(
             val initStatus = initialState.optString("status", "unknown")
             val initOrigin = resolveOrigin(loadedUrl ?: initialState.optString("url"), initialUrl)
 
+            val initialTitle = initialState.optString("title", "")
+            if (initialTitle.isNotBlank()) {
+                routerManager.refineDetectedRouterFromModel(initialTitle)
+                routerManager.logMessage("صفحة الدخول المحمّلة: $initialTitle (${initOrigin})")
+            }
+
             if (initStatus == "authenticated") {
                 finishAuthenticated(currentHost, initOrigin, username.trim(), password, rememberCredentials)
                 return@withLock
@@ -623,10 +639,51 @@ class HuaweiSessionEngine(
             }
 
             routerManager.setAuthState(RouterAuthState.SubmittingCredentials(currentHost))
-            val submitObj = parseJson(evalJs(HuaweiJsScripts.buildLoginScript(username.trim(), password, autoSubmit = true)))
-            val filled = submitObj.optBoolean("filled", false)
-            val submitted = submitObj.optBoolean("submitted", false)
-            routerManager.logMessage("إرسال الدخول: filled=$filled submitted=$submitted method=${submitObj.optString("method")}")
+
+            // Retry waiting for delayed JS/SPA/iframe login forms (especially right after SSL approval or redirects)
+            var submitObj = JSONObject()
+            var filled = false
+            var submitted = false
+            var lastReason = ""
+            for (tryIdx in 1..12) {
+                val rawSubmit = evalJs(
+                    HuaweiJsScripts.buildLoginScript(username.trim(), password, autoSubmit = true),
+                    timeoutMs = 5_000
+                )
+                submitObj = parseJson(rawSubmit)
+                filled = submitObj.optBoolean("filled", false)
+                submitted = submitObj.optBoolean("submitted", false)
+                lastReason = submitObj.optString("reason", if (rawSubmit.isNullOrBlank()) "empty_eval_result" else "")
+
+                if (submitObj.optBoolean("hasCaptcha", false)) break
+                if (filled && submitted) break
+
+                // Check if the router auto-redirected into an authenticated state during wait
+                val checkState = parseJson(evalJs(HuaweiJsScripts.DETECT_PAGE_STATE_JS, timeoutMs = 3_000))
+                if (checkState.optString("status") == "authenticated") {
+                    val authOrigin = resolveOrigin(checkState.optString("url").ifBlank { null }, initOrigin)
+                    finishAuthenticated(currentHost, authOrigin, username.trim(), password, rememberCredentials)
+                    return@withLock
+                }
+                if (checkState.optBoolean("hasCaptcha", false)) {
+                    routerManager.setAuthState(
+                        RouterAuthState.Error("صفحة الراوتر تعرض رمز تحقق (Captcha). اضغط «تسجيل الدخول يدويًا» لإدخال الرمز.")
+                    )
+                    return@withLock
+                }
+
+                if (tryIdx < 12) delay(550)
+            }
+
+            val diagTitle = submitObj.optString("title", "")
+            val diagUrl = submitObj.optString("url", "")
+            val diagDocs = submitObj.optInt("docsCount", 0)
+            val diagPass = submitObj.optInt("passCount", 0)
+            val diagUser = submitObj.optInt("userCount", 0)
+            routerManager.logMessage(
+                "إرسال الدخول: filled=$filled submitted=$submitted method=${submitObj.optString("method")} " +
+                    "reason=$lastReason docs=$diagDocs pass=$diagPass user=$diagUser title=$diagTitle url=$diagUrl"
+            )
 
             if (submitObj.optBoolean("hasCaptcha", false)) {
                 routerManager.setAuthState(
@@ -635,9 +692,12 @@ class HuaweiSessionEngine(
                 return@withLock
             }
             if (!filled || !submitted) {
-                val title = submitObj.optString("title", "").ifBlank { submitObj.optString("reason") }
+                val hint = diagTitle.ifBlank { lastReason.ifBlank { "no_form_found" } }
                 routerManager.setAuthState(
-                    RouterAuthState.Error("تعذر إرسال نموذج الدخول تلقائيًا ($title). جرّب «تسجيل الدخول يدويًا».")
+                    RouterAuthState.Error(
+                        "تعذر إرسال نموذج الدخول تلقائيًا ($hint). جرّب «تسجيل الدخول يدويًا» أو أعد المحاولة عبر HTTP.",
+                        canRetryWithHttp = !initialUrl.startsWith("http://")
+                    )
                 )
                 return@withLock
             }

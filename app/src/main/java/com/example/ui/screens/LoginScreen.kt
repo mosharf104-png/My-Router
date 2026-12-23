@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.BuildConfig
 import com.example.analytics.AdAnalyticsRepository
 import com.example.analytics.AdBanner
 import com.example.router.HuaweiSessionEngine
@@ -235,7 +236,7 @@ fun LoginScreen(
                         color = Color.White
                     )
                     Text(
-                        text = "WE • Vodafone • Orange • Etisalat • v2.13",
+                        text = "WE • Vodafone • Orange • Etisalat • v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.88f),
                         textAlign = TextAlign.Center
@@ -781,13 +782,15 @@ fun LoginScreen(
                 }
             }
 
-            TextButton(
-                onClick = onOpenAdminPanel,
-                modifier = Modifier.heightIn(min = 48.dp).testTag("login_admin_panel_button")
-            ) {
-                Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("لوحة الإدارة والإعلانات", style = MaterialTheme.typography.labelMedium)
+            if (BuildConfig.IS_ADMIN_BUILD) {
+                TextButton(
+                    onClick = onOpenAdminPanel,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("login_admin_panel_button")
+                ) {
+                    Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("لوحة الإدارة والإعلانات", style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
     }

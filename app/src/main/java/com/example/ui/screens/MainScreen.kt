@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.analytics.AdAnalyticsRepository
 import com.example.analytics.AdBanner
 import com.example.router.HuaweiSessionEngine
@@ -67,7 +68,7 @@ fun MainScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "${selectedTab.label} • v2.12",
+                                text = "${selectedTab.label} • v${BuildConfig.VERSION_NAME}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.85f)
                             )
@@ -85,11 +86,13 @@ fun MainScreen(
                         ) {
                             Icon(Icons.Default.SupportAgent, contentDescription = "الدعم والاقتراحات")
                         }
-                        IconButton(
-                            onClick = onOpenAdminPanel,
-                            modifier = Modifier.testTag("topbar_admin_button")
-                        ) {
-                            Icon(Icons.Default.AdminPanelSettings, contentDescription = "لوحة الإدارة")
+                        if (BuildConfig.IS_ADMIN_BUILD) {
+                            IconButton(
+                                onClick = onOpenAdminPanel,
+                                modifier = Modifier.testTag("topbar_admin_button")
+                            ) {
+                                Icon(Icons.Default.AdminPanelSettings, contentDescription = "لوحة الإدارة")
+                            }
                         }
                         IconButton(
                             onClick = {

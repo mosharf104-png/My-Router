@@ -239,7 +239,7 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
-                        if (showAdminPanel) {
+                        if (BuildConfig.IS_ADMIN_BUILD && showAdminPanel) {
                             AdsAdminDialog(
                                 repository = adAnalyticsRepository,
                                 onDismiss = { showAdminPanel = false }

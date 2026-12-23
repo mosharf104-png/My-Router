@@ -21,11 +21,16 @@ android {
   compileSdk { version = release(37) { minorApiLevel = 0 } }
 
   defaultConfig {
+    val isAdminBuild = (findProperty("adminBuild") as? String)?.toBoolean() ?: true
+    val propVersionCode = (findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 16
+    val propVersionName = (findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "2.14"
+
     applicationId = "com.aistudio.weroutercontrol.kxmpzq"
     minSdk = 24
     targetSdk = 37
-    versionCode = 15
-    versionName = "2.13"
+    versionCode = propVersionCode
+    versionName = propVersionName
+    buildConfigField("boolean", "IS_ADMIN_BUILD", isAdminBuild.toString())
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -44,11 +44,26 @@ jobs:
     - name: Run Unit Tests
       run: ./gradlew testDebugUnitTest --stacktrace
 
-    - name: Build Release APK Only
-      run: ./gradlew assembleRelease -Pandroid.injected.testOnly=false --stacktrace
+    - name: Build Users Release APK (v1.0)
+      run: |
+        mkdir -p dist
+        ./gradlew assembleRelease -PadminBuild=false -PappVersionCode=1 -PappVersionName=1.0 -Pandroid.injected.testOnly=false --stacktrace
+        cp app/build/outputs/apk/release/app-release.apk dist/AlRouterBsohola-Users-v1.0.apk
 
-    - name: Upload Release APK Artifact
+    - name: Build Developer Release APK (v2.14)
+      run: |
+        mkdir -p dist
+        ./gradlew assembleRelease -PadminBuild=true -PappVersionCode=16 -PappVersionName=2.14 -Pandroid.injected.testOnly=false --stacktrace
+        cp app/build/outputs/apk/release/app-release.apk dist/AlRouterBsohola-Developer-v2.14.apk
+
+    - name: Upload Users APK Artifact (v1.0)
       uses: actions/upload-artifact@v4
       with:
-        name: app-release-apk
-        path: app/build/outputs/apk/release/app-release.apk
+        name: users-v1-apk
+        path: dist/AlRouterBsohola-Users-v1.0.apk
+
+    - name: Upload Developer APK Artifact (v2.14)
+      uses: actions/upload-artifact@v4
+      with:
+        name: developer-apk
+        path: dist/AlRouterBsohola-Developer-v2.14.apk

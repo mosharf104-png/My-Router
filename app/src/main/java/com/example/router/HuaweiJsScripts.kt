@@ -418,11 +418,13 @@ object HuaweiJsScripts {
             (function() {
                 try {
                     $SHARED_DOM_HELPERS
-                    function pickVisible(doc, win, selectors) {
+                    function pickMatching(doc, win, selectors, requireVisible) {
                         for (var s = 0; s < selectors.length; s++) {
                             var list = doc.querySelectorAll(selectors[s]);
                             for (var i = 0; i < list.length; i++) {
-                                if (__isVisible(list[i], win) && !list[i].disabled) return list[i];
+                                var el = list[i];
+                                if (el.disabled || el.type === 'hidden') continue;
+                                if (!requireVisible || __isVisible(el, win)) return el;
                             }
                         }
                         return null;
@@ -431,67 +433,120 @@ object HuaweiJsScripts {
                     var wins = [];
                     __gatherWins(window, wins, 0);
                     var targetWin = null, userEl = null, passEl = null, hasCaptcha = false;
+                    var totalPass = 0, totalUser = 0;
 
                     var userSelectors = [
-                        '#txt_Username', '#txt_username', '#user_name', '#UserName', '#username',
-                        '#pc-login-user', '#Frm_Username', '#login_username',
+                        '#txt_Username', '#txt_username', '#txt_UserName', '#user_name', '#UserName', '#username',
+                        '#pc-login-user', '#Frm_Username', '#login_username', '#login_user', '#user', '#name',
                         'input[name="Username"]', 'input[name="username"]', 'input[name="UserName"]',
-                        'input[name*="user" i]', 'input[id*="user" i]',
+                        'input[autocomplete="username"]',
+                        'input[name*="user" i]', 'input[id*="user" i]', 'input[placeholder*="user" i]',
+                        'input[placeholder*="مستخدم"]',
                         'input[type="text"]', 'input[type="email"]'
                     ];
                     var passSelectors = [
-                        '#txt_Password', '#txt_password', '#Password', '#password',
-                        '#pc-login-password', '#Frm_Password', '#login_password',
+                        '#txt_Password', '#txt_password', '#txt_PassWord', '#Password', '#password',
+                        '#pc-login-password', '#Frm_Password', '#login_password', '#login_pwd', '#login_pass',
+                        '#pwd', '#pass',
                         'input[name="Password"]', 'input[name="password"]',
-                        'input[type="password"]'
+                        'input[autocomplete="current-password"]',
+                        'input[type="password"]',
+                        'input[name*="pwd" i]', 'input[id*="pwd" i]', 'input[name*="pass" i]', 'input[id*="pass" i]',
+                        'input[placeholder*="pass" i]', 'input[placeholder*="مرور"]'
                     ];
 
-                    for (var wi = 0; wi < wins.length; wi++) {
-                        var w = wins[wi], d = w.document;
-                        var p = pickVisible(d, w, passSelectors);
-                        if (p) {
-                            var u = pickVisible(d, w, userSelectors);
-                            if (u) {
-                                targetWin = w; userEl = u; passEl = p;
-                                var caps = d.querySelectorAll(
-                                    'img[src*="captcha" i], img[src*="checkcode" i], img[src*="validatecode" i], ' +
-                                    'input[name*="captcha" i], input[name*="checkcode" i], input[id*="captcha" i]'
-                                );
-                                for (var c = 0; c < caps.length; c++) {
-                                    if (__isVisible(caps[c], w)) { hasCaptcha = true; break; }
+                    function searchForms(requireVisible, allowPasswordOnly) {
+                        for (var wi = 0; wi < wins.length; wi++) {
+                            var w = wins[wi], d;
+                            try { d = w.document; } catch (_) { continue; }
+                            if (!d) continue;
+                            var p = pickMatching(d, w, passSelectors, requireVisible);
+                            if (p) {
+                                var u = pickMatching(d, w, userSelectors, requireVisible);
+                                if (u === p) u = null;
+                                if (u || allowPasswordOnly) {
+                                    targetWin = w; userEl = u; passEl = p;
+                                    var caps = d.querySelectorAll(
+                                        'img[src*="captcha" i], img[src*="checkcode" i], img[src*="validatecode" i], ' +
+                                        'input[name*="captcha" i], input[name*="checkcode" i], input[id*="captcha" i]'
+                                    );
+                                    for (var c = 0; c < caps.length; c++) {
+                                        if (__isVisible(caps[c], w)) { hasCaptcha = true; break; }
+                                    }
+                                    return true;
                                 }
-                                break;
+                            }
+                        }
+                        return false;
+                    }
+
+                    for (var wi2 = 0; wi2 < wins.length; wi2++) {
+                        try {
+                            var dCnt = wins[wi2].document;
+                            if (!dCnt) continue;
+                            totalPass += dCnt.querySelectorAll('input[type="password"]').length;
+                            totalUser += dCnt.querySelectorAll('input[type="text"], input[type="email"]').length;
+                        } catch (_) {}
+                    }
+
+                    // Priority: 1) visible user+pass, 2) non-hidden user+pass, 3) visible password-only, 4) non-hidden password-only
+                    if (!searchForms(true, false)) {
+                        if (!searchForms(false, false)) {
+                            if (!searchForms(true, true)) {
+                                searchForms(false, true);
                             }
                         }
                     }
 
-                    if (!userEl || !passEl || !targetWin) {
-                        return JSON.stringify({ filled: false, submitted: false, reason: 'no_visible_inputs', title: document.title || '' });
+                    if (!passEl || !targetWin) {
+                        return JSON.stringify({
+                            filled: false,
+                            submitted: false,
+                            method: 'none',
+                            reason: 'no_visible_inputs',
+                            title: document.title || '',
+                            url: window.location.href || '',
+                            docsCount: wins.length,
+                            passCount: totalPass,
+                            userCount: totalUser
+                        });
                     }
-                    __setInputVal(userEl, targetWin, $safeUser);
+                    if (userEl) {
+                        __setInputVal(userEl, targetWin, $safeUser);
+                    }
                     __setInputVal(passEl, targetWin, $safePass);
                     if (hasCaptcha) {
-                        return JSON.stringify({ filled: true, submitted: false, hasCaptcha: true, reason: 'captcha_detected' });
+                        return JSON.stringify({
+                            filled: true,
+                            submitted: false,
+                            hasCaptcha: true,
+                            method: 'none',
+                            reason: 'captcha_detected',
+                            title: document.title || '',
+                            url: window.location.href || ''
+                        });
                     }
 
                     var submitted = false, method = 'none';
                     if ($autoSubmit) {
                         var d2 = targetWin.document;
                         var btnSelectors = [
-                            '#loginbutton', '#button', '#btn_login', '#btnLogin', '#btn_Login',
-                            '#pc-login-btn', '#LoginId', '#loginBtn',
+                            '#loginbutton', '#button', '#btn_login', '#btnLogin', '#btn_Login', '#Btn_Login',
+                            '#pc-login-btn', '#LoginId', '#loginBtn', '#login_btn', '#login_submit', '#btn_submit',
                             'button[type="submit"]', 'input[type="submit"]',
                             'input[type="button"][onclick*="login" i]',
                             'input[type="button"][onclick*="submit" i]',
+                            'button[id*="login" i]', 'input[id*="login" i]', 'a[id*="login" i]',
                             'button.login', '.login-btn', '#submit'
                         ];
-                        var btn = pickVisible(d2, targetWin, btnSelectors);
+                        var btn = pickMatching(d2, targetWin, btnSelectors, true)
+                            || pickMatching(d2, targetWin, btnSelectors, false);
                         if (!btn) {
                             var candidates = d2.querySelectorAll('button, input[type="button"], a, div[onclick], span[onclick]');
-                            var btnWords = ['log in', 'login', 'sign in', 'تسجيل الدخول', 'دخول'];
+                            var btnWords = ['log in', 'login', 'sign in', 'تسجيل الدخول', 'دخول', 'submit'];
                             for (var bi = 0; bi < candidates.length; bi++) {
                                 var cand = candidates[bi];
-                                if (!__isVisible(cand, targetWin)) continue;
+                                if (cand.disabled) continue;
                                 var label = (cand.innerText || cand.value || '').toLowerCase().trim();
                                 if (label.length > 0 && label.length <= 24) {
                                     for (var bw = 0; bw < btnWords.length; bw++) {
@@ -514,9 +569,27 @@ object HuaweiJsScripts {
                             passEl.dispatchEvent(enterEvt); submitted = true; method = 'enterKey';
                         }
                     }
-                    return JSON.stringify({ filled: true, submitted: submitted, hasCaptcha: false, method: method, title: document.title || '' });
+                    return JSON.stringify({
+                        filled: true,
+                        submitted: submitted,
+                        hasCaptcha: false,
+                        method: method,
+                        title: document.title || '',
+                        url: window.location.href || '',
+                        passwordOnly: !userEl,
+                        docsCount: wins.length,
+                        passCount: totalPass,
+                        userCount: totalUser
+                    });
                 } catch (e) {
-                    return JSON.stringify({ filled: false, submitted: false, reason: String(e) });
+                    return JSON.stringify({
+                        filled: false,
+                        submitted: false,
+                        method: 'error',
+                        reason: String(e),
+                        title: document.title || '',
+                        url: window.location.href || ''
+                    });
                 }
             })();
         """.trimIndent()
